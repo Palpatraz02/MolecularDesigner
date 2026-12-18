@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="face" x1="0" y1="12" x2="0" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#62a0ea"/>
+      <stop offset="1" stop-color="#1c71d8"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="12" y1="0" x2="116" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1a5fb4"/>
+      <stop offset="0.04" stop-color="#1c71d8"/>
+      <stop offset="0.96" stop-color="#1c71d8"/>
+      <stop offset="1" stop-color="#1a5fb4"/>
+    </linearGradient>
+    <radialGradient id="atom" cx="0.38" cy="0.35" r="0.7">
+      <stop offset="0" stop-color="#ff7b63"/>
+      <stop offset="1" stop-color="#c01c28"/>
+    </radialGradient>
+  </defs>
+  <!-- plate: depth edge, then face -->
+  <rect x="12" y="20" width="104" height="96" rx="14" fill="url(#edge)"/>
+  <rect x="12" y="12" width="104" height="96" rx="14" fill="url(#face)"/>
+  <rect x="13" y="13" width="102" height="94" rx="13" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="2"/>
+  <!-- faint drawing grid -->
+  <g stroke="#ffffff" stroke-opacity="0.08" stroke-width="1">
+    <path d="M12 36 H116 M12 60 H116 M12 84 H116 M36 12 V108 M60 12 V108 M84 12 V108"/>
+  </g>
+  <!-- bond shadow -->
+  <path d="M40 52 L59.05 63 L59.05 85 L40 96 L20.95 85 L20.95 63 Z M59.05 63 L78.11 52 L97.16 63" fill="none" stroke="#0b3a73" stroke-opacity="0.35" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" transform="translate(0 2)"/>
+  <path d="M39.81 61.13 L51.24 67.73 M51.24 80.27 L39.81 86.87 M28.95 80.6 L28.95 67.4 M74.51 50 L74.51 30 M81.71 50 L81.71 30" fill="none" stroke="#0b3a73" stroke-opacity="0.35" stroke-width="4" stroke-linecap="round" transform="translate(0 2)"/>
+  <!-- bonds -->
+  <path d="M40 52 L59.05 63 L59.05 85 L40 96 L20.95 85 L20.95 63 Z M59.05 63 L78.11 52 L97.16 63" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M39.81 61.13 L51.24 67.73 M51.24 80.27 L39.81 86.87 M28.95 80.6 L28.95 67.4 M74.51 50 L74.51 30 M81.71 50 L81.71 30" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round"/>
+  <!-- oxygen atoms -->
+  <g stroke="#ffffff" stroke-width="3">
+    <circle cx="78.11" cy="30" r="8" fill="url(#atom)"/>
+    <circle cx="97.16" cy="63" r="8" fill="url(#atom)"/>
+  </g>
+</svg>

@@ -12,12 +12,18 @@ use gtk::{gdk, gio, glib};
 const APP_ID: &str = "io.github.moleculardesigner.MolecularDesigner";
 
 fn main() -> glib::ExitCode {
+    // Embedded app icon; GtkApplication adds the resource base path's
+    // `icons/` folder (derived from the app id) to the icon theme.
+    gio::resources_register_include!("resources.gresource").expect("failed to register resources");
+
     let app = adw::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_OPEN)
         .build();
 
     app.connect_startup(|app| {
+        gtk::Window::set_default_icon_name(APP_ID);
+
         let provider = gtk::CssProvider::new();
         provider.load_from_string(include_str!("ui/style.css"));
         gtk::style_context_add_provider_for_display(
@@ -46,7 +52,7 @@ fn main() -> glib::ExitCode {
             move |_, _| {
                 let dialog = adw::AboutDialog::builder()
                     .application_name("Molecular Designer")
-                    .application_icon("applications-science-symbolic")
+                    .application_icon(APP_ID)
                     .version(env!("CARGO_PKG_VERSION"))
                     .comments("Draw chemical structures with live valence checking")
                     .license_type(gtk::License::Gpl30)

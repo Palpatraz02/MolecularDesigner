@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Molecular Designer
+Comment=Draw chemical structures with live valence checking
+Exec=molecular-designer %F
+Icon=io.github.moleculardesigner.MolecularDesigner
+Terminal=false
+Type=Application
+Categories=Science;Chemistry;
+Keywords=chemistry;molecule;structure;editor;ChemDraw;SMILES;
+MimeType=chemical/x-cdxml;chemical/x-cdx;chemical/x-mdl-molfile;chemical/x-mdl-sdfile;chemical/x-daylight-smiles;
+StartupNotify=true

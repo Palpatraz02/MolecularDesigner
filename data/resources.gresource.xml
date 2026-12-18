@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/io/github/moleculardesigner/MolecularDesigner/icons/scalable/apps">
+    <file preprocess="xml-stripblanks" alias="io.github.moleculardesigner.MolecularDesigner.svg">icons/hicolor/scalable/apps/io.github.moleculardesigner.MolecularDesigner.svg</file>
+  </gresource>
+  <gresource prefix="/io/github/moleculardesigner/MolecularDesigner/icons/symbolic/apps">
+    <file preprocess="xml-stripblanks" alias="io.github.moleculardesigner.MolecularDesigner-symbolic.svg">icons/hicolor/symbolic/apps/io.github.moleculardesigner.MolecularDesigner-symbolic.svg</file>
+  </gresource>
+</gresources>
