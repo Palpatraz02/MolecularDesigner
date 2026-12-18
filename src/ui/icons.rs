@@ -18,6 +18,7 @@ pub enum Icon {
     Ring(u8, bool),
     Charge(i8),
     Arrow(ArrowKind),
+    Bracket,
     Text,
     PeriodicTable,
 }
@@ -166,7 +167,42 @@ fn paint(cr: &cairo::Context, icon: Icon) -> Result<(), cairo::Error> {
                 cr.close_path();
                 cr.fill()?;
             }
+            ArrowKind::CurvedFull => {
+                cr.move_to(3.0, 15.0);
+                cr.curve_to(4.0, 4.5, 14.0, 4.5, 16.0, 12.5);
+                cr.stroke()?;
+                cr.move_to(16.8, 15.0);
+                cr.line_to(12.2, 11.4);
+                cr.line_to(17.6, 10.2);
+                cr.close_path();
+                cr.fill()?;
+            }
+            ArrowKind::CurvedFishhook => {
+                cr.move_to(3.0, 15.0);
+                cr.curve_to(4.0, 4.5, 14.0, 4.5, 16.5, 14.5);
+                cr.line_to(18.0, 9.8);
+                cr.stroke()?;
+            }
         },
+        Icon::Bracket => {
+            // [ ]_n polymer repeat bracket
+            cr.move_to(6.5, 3.5);
+            cr.line_to(3.5, 3.5);
+            cr.line_to(3.5, 16.5);
+            cr.line_to(6.5, 16.5);
+            cr.move_to(11.5, 3.5);
+            cr.line_to(14.5, 3.5);
+            cr.line_to(14.5, 16.5);
+            cr.line_to(11.5, 16.5);
+            cr.stroke()?;
+            // Tiny 'n' subscript on bottom-right
+            cr.set_line_width(1.2);
+            cr.move_to(16.2, 17.5);
+            cr.line_to(16.2, 14.2);
+            cr.curve_to(16.2, 13.5, 18.4, 13.5, 18.4, 14.8);
+            cr.line_to(18.4, 17.5);
+            cr.stroke()?;
+        }
         Icon::Text => {
             line(cr, 4.5, 4.5, 15.5, 4.5);
             line(cr, 10.0, 4.5, 10.0, 16.0);

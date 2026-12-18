@@ -7,7 +7,7 @@
 
 use super::perception::Graph;
 use super::stereo::{self, Tetrahedral};
-use crate::chem::{AtomId, Molecule};
+use crate::chem::{AtomId, Element, Molecule};
 use crate::io::{self, ChemFormat};
 
 /// Maximum number of residues built offline to keep 2D layout instantaneous.
@@ -299,6 +299,227 @@ impl Peptide {
             }
         }
     }
+
+    /// Net charge at a given pH using standard EMBOSS pKa values, accounting
+    /// for N- and C-terminal caps (which neutralize terminal ionization).
+    pub fn net_charge_at_ph(&self, ph: f64) -> f64 {
+        let pos = |pka: f64| 1.0 / (1.0 + 10.0_f64.powf(ph - pka));
+        let neg = |pka: f64| -1.0 / (1.0 + 10.0_f64.powf(pka - ph));
+        let mut q = 0.0;
+        if self.n_term == NTerm::Free {
+            q += pos(8.6);
+        }
+        if self.c_term == CTerm::Oh {
+            q += neg(3.6);
+        }
+        for r in &self.residues {
+            match r.aa.code1 {
+                'D' => q += neg(3.9),
+                'E' => q += neg(4.1),
+                'C' => q += neg(8.5),
+                'Y' => q += neg(10.1),
+                'H' => q += pos(6.5),
+                'K' => q += pos(10.8),
+                'R' => q += pos(12.5),
+                _ => {}
+            }
+        }
+        q
+    }
+
+    /// Isoelectric point (pI) via bisection of [`Peptide::net_charge_at_ph`].
+    pub fn isoelectric_point(&self) -> f64 {
+        let (mut lo, mut hi) = (0.0_f64, 14.0_f64);
+        for _ in 0..32 {
+            let mid = 0.5 * (lo + hi);
+            if self.net_charge_at_ph(mid) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+
+    /// Kyte–Doolittle grand average of hydropathicity (GRAVY) index.
+    pub fn gravy(&self) -> f64 {
+        if self.residues.is_empty() {
+            return 0.0;
+        }
+        let sum: f64 = self
+            .residues
+            .iter()
+            .map(|r| match r.aa.code1 {
+                'I' => 4.5,
+                'V' => 4.2,
+                'L' => 3.8,
+                'F' => 2.8,
+                'C' => 2.5,
+                'M' => 1.9,
+                'A' => 1.8,
+                'G' => -0.4,
+                'T' => -0.7,
+                'S' => -0.8,
+                'W' => -0.9,
+                'Y' => -1.3,
+                'P' => -1.6,
+                'H' => -3.2,
+                'E' => -3.5,
+                'Q' => -3.5,
+                'D' => -3.5,
+                'N' => -3.5,
+                'K' => -3.9,
+                'R' => -4.5,
+                _ => 0.0,
+            })
+            .sum();
+        sum / self.residues.len() as f64
+    }
+
+    /// Theoretical MS/MS backbone fragment ions (`a`, `b`, `c`, `y`, `z•`) with
+    /// `z = 1+` and `z = 2+` m/z values and applicable neutral losses (`−H₂O`, `−NH₃`).
+    pub fn fragment_ions(&self) -> Vec<FragmentIonRow> {
+        let n = self.residues.len();
+        if n < 2 {
+            return Vec::new();
+        }
+        const H_PLUS: f64 = super::properties::PROTON;
+        const H2O: f64 = 18.010_564_684;
+        const NH3: f64 = 17.026_549_101;
+        const NH2: f64 = 16.018_724_069;
+        const CO: f64 = 27.994_914_620;
+
+        let n_cap_mass = match self.n_term {
+            NTerm::Free => 0.0,
+            NTerm::Ac => 42.010_564_684,      // C2H2O
+            NTerm::Boc => 100.052_429_494,    // C5H8O2
+            NTerm::Formyl => 27.994_914_620,  // CO
+        };
+        let c_cap_mass = match self.c_term {
+            CTerm::Oh => H2O,
+            CTerm::Nh2 => NH3,
+            CTerm::OMe => 32.026_214_748, // CH3OH
+            CTerm::OEt => 46.041_864_812, // C2H5OH
+        };
+
+        let masses: Vec<f64> = self.residues.iter().map(|r| residue_monoisotopic_mass(r.aa.code1)).collect();
+        let mut rows = Vec::with_capacity(n - 1);
+        let mut prefix_mass = n_cap_mass;
+        let total_res_mass: f64 = masses.iter().sum();
+
+        for i in 1..n {
+            prefix_mass += masses[i - 1];
+            let suffix_mass = total_res_mass - (prefix_mass - n_cap_mass) + c_cap_mass;
+
+            let b1 = prefix_mass + H_PLUS;
+            let b2 = (prefix_mass + 2.0 * H_PLUS) / 2.0;
+            let a1 = b1 - CO;
+            let c1 = b1 + NH3;
+
+            let y1 = suffix_mass + H_PLUS;
+            let y2 = (suffix_mass + 2.0 * H_PLUS) / 2.0;
+            let z1 = y1 - NH2;
+
+            let prefix_has_h2o = self.residues[..i].iter().any(|r| matches!(r.aa.code1, 'S' | 'T' | 'E' | 'D'));
+            let prefix_has_nh3 = self.residues[..i].iter().any(|r| matches!(r.aa.code1, 'R' | 'K' | 'Q' | 'N'));
+            let suffix_has_h2o = self.residues[i..].iter().any(|r| matches!(r.aa.code1, 'S' | 'T' | 'E' | 'D'));
+            let suffix_has_nh3 = self.residues[i..].iter().any(|r| matches!(r.aa.code1, 'R' | 'K' | 'Q' | 'N'));
+
+            rows.push(FragmentIonRow {
+                index: i,
+                y_index: n - i,
+                residue_n: self.residues[i - 1].aa.code1,
+                residue_c: self.residues[i].aa.code1,
+                a1,
+                b1,
+                b2,
+                c1,
+                b1_h2o: prefix_has_h2o.then_some(b1 - H2O),
+                b1_nh3: prefix_has_nh3.then_some(b1 - NH3),
+                y1,
+                y2,
+                z1,
+                y1_h2o: suffix_has_h2o.then_some(y1 - H2O),
+                y1_nh3: suffix_has_nh3.then_some(y1 - NH3),
+            });
+        }
+        rows
+    }
+
+    /// Tab-separated MS/MS fragment ion table for clipboard export.
+    pub fn fragment_table_tsv(&self) -> String {
+        let rows = self.fragment_ions();
+        let mut out = String::from("#\tRes\ta+\tb+\tb2+\tb-H2O\tb-NH3\tc+\ty#\ty+\ty2+\ty-H2O\ty-NH3\tz•+\n");
+        let fmt_opt = |v: Option<f64>| v.map_or_else(|| "—".to_string(), |x| format!("{x:.4}"));
+        for r in rows {
+            out.push_str(&format!(
+                "b{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{:.4}\ty{}\t{:.4}\t{:.4}\t{}\t{}\t{:.4}\n",
+                r.index,
+                r.residue_n,
+                r.a1,
+                r.b1,
+                r.b2,
+                fmt_opt(r.b1_h2o),
+                fmt_opt(r.b1_nh3),
+                r.c1,
+                r.y_index,
+                r.y1,
+                r.y2,
+                fmt_opt(r.y1_h2o),
+                fmt_opt(r.y1_nh3),
+                r.z1,
+            ));
+        }
+        out
+    }
+}
+
+/// One backbone cleavage site in an MS/MS peptide fragmentation ladder.
+#[derive(Clone, Copy, Debug)]
+pub struct FragmentIonRow {
+    /// N-terminal ion index (`1..n-1`, e.g. `b1`, `b2`, …).
+    pub index: usize,
+    /// C-terminal ion index (`n-1..1`, e.g. `y4`, `y3`, …).
+    pub y_index: usize,
+    pub residue_n: char,
+    pub residue_c: char,
+    pub a1: f64,
+    pub b1: f64,
+    pub b2: f64,
+    pub c1: f64,
+    pub b1_h2o: Option<f64>,
+    pub b1_nh3: Option<f64>,
+    pub y1: f64,
+    pub y2: f64,
+    pub z1: f64,
+    pub y1_h2o: Option<f64>,
+    pub y1_nh3: Option<f64>,
+}
+
+/// Exact monoisotopic residue mass (neutral amino acid minus H₂O).
+fn residue_monoisotopic_mass(code1: char) -> f64 {
+    match code1 {
+        'G' => 57.021_463_721,
+        'A' => 71.037_113_785,
+        'S' => 87.032_028_404,
+        'P' => 97.052_763_849,
+        'V' => 99.068_413_913,
+        'T' => 101.047_678_468,
+        'C' => 103.009_184_785,
+        'I' | 'L' => 113.084_063_977,
+        'N' => 114.042_927_441,
+        'D' => 115.026_943_024,
+        'Q' => 128.058_577_505,
+        'K' => 128.094_963_015,
+        'E' => 129.042_593_088,
+        'M' => 131.040_484_913,
+        'H' => 137.058_911_858,
+        'F' => 147.068_413_913,
+        'R' => 156.101_111_024,
+        'Y' => 163.063_328_532,
+        'W' => 186.079_312_950,
+        _ => 0.0,
+    }
 }
 
 /// Parse `input` into one (or, when ambiguous like `"ALA"`, two) peptide
@@ -515,6 +736,33 @@ fn parse_one_letter_tokens(tokens: &[&str]) -> Option<Peptide> {
 /// acids, with optional `Ac-`/`Boc-`/`For-` N-cap and `-OH`/`-NH2`/`-OMe`/`-OEt`
 /// C-cap) directly from a connected molecular fragment.
 pub fn recognize(mol: &Molecule, atoms: &[AtomId]) -> Option<Peptide> {
+    if atoms.iter().any(|&a| mol.atom(a).is_some_and(super::Atom::is_superatom)) {
+        let expanded = mol.submolecule(atoms).expand_superatoms();
+        let all: Vec<_> = expanded.atoms().map(|(id, _)| id).collect();
+        return recognize(&expanded, &all);
+    }
+    // If the fragment is in zwitterionic / pH-protonated form (e.g. +H3N-...-COO-),
+    // neutralize protic O- / N+ charges on a scratch copy so recognition still works.
+    let has_protic_charge = atoms.iter().any(|&id| {
+        mol.atom(id).is_some_and(|a| {
+            (a.element == Element::O && a.charge == -1 && mol.degree(id) == 1)
+                || (a.element == Element::N && a.charge == 1 && mol.degree(id) <= 2)
+        })
+    });
+    if has_protic_charge {
+        let mut copy = mol.submolecule(atoms);
+        let ids: Vec<_> = copy.atoms().map(|(id, _)| id).collect();
+        for id in &ids {
+            let deg = copy.degree(*id);
+            if let Some(a) = copy.atom_mut(*id)
+                && ((a.element == Element::O && a.charge == -1 && deg == 1)
+                    || (a.element == Element::N && a.charge == 1 && deg <= 2))
+            {
+                a.charge = 0;
+            }
+        }
+        return recognize(&copy, &ids);
+    }
     if atoms.len() < 4 {
         return None;
     }
@@ -1285,5 +1533,52 @@ mod tests {
             let frags = mol.fragments();
             assert!(recognize(&mol, &frags[0]).is_none(), "false positive peptide for {smi}");
         }
+    }
+
+    #[test]
+    fn peptide_msms_fragments_and_hplc_properties() {
+        // Leu-enkephalin: YGGFL (5 residues -> 4 amide cleavage sites; exact M = 555.2693, [M+H]+ = 556.2766)
+        let enk = parse_candidates("YGGFL").into_iter().next().unwrap();
+        let frags = enk.fragment_ions();
+        assert_eq!(frags.len(), 4);
+        // b1(Y) = 163.063329 + 1.007276 = 164.0706
+        assert!((frags[0].b1 - 164.0706).abs() < 0.001, "{}", frags[0].b1);
+        // b2(YG) = 164.0706 + 57.021464 = 221.0921
+        assert!((frags[1].b1 - 221.0921).abs() < 0.001, "{}", frags[1].b1);
+        // y1(L) is at the last cleavage (F|L -> index 3, y_index 1)
+        assert_eq!(frags[3].y_index, 1);
+        assert!((frags[3].y1 - 132.1019).abs() < 0.001, "{}", frags[3].y1);
+        // y2(FL) is at cleavage 2 (G|F -> index 2, y_index 2)
+        assert_eq!(frags[2].y_index, 2);
+        assert!((frags[2].y1 - 279.1703).abs() < 0.001, "{}", frags[2].y1);
+        // Complementary check at every cleavage: b_i + y_{n-i} - H+ = [M+H]+
+        for r in &frags {
+            let sum = r.b1 + r.y1 - 1.007_276_466_621;
+            assert!((sum - 556.2766).abs() < 0.001, "b{}+y{}-H+ = {sum}", r.index, r.y_index);
+        }
+        // a1 = b1 - CO
+        assert!((frags[0].b1 - frags[0].a1 - 27.9949).abs() < 0.001);
+        // c1 = b1 + NH3
+        assert!((frags[0].c1 - frags[0].b1 - 17.0265).abs() < 0.001);
+        // TSV output contains header and 4 cleavage rows
+        let tsv = enk.fragment_table_tsv();
+        assert_eq!(tsv.lines().count(), 5);
+
+        // HPLC properties: YGGFL has pI ~ 5.5, GRAVY ~ +0.86, net charge at pH 7.4 ~ -0.05..0.0
+        let pi = enk.isoelectric_point();
+        assert!((4.5..6.8).contains(&pi), "pI={pi}");
+        assert!((enk.gravy() - 0.86).abs() < 0.05, "gravy={}", enk.gravy());
+        let q74 = enk.net_charge_at_ph(7.4);
+        assert!(q74.abs() < 0.3, "q74={q74}");
+
+        // Basic peptide KR has high pI (> 10) and positive charge at pH 7.4
+        let kr = parse_candidates("KR").into_iter().next().unwrap();
+        assert!(kr.isoelectric_point() > 10.0, "KR pI={}", kr.isoelectric_point());
+        assert!(kr.net_charge_at_ph(7.4) > 1.5);
+
+        // Acidic peptide DE has low pI (< 4) and negative charge at pH 7.4
+        let de = parse_candidates("DE").into_iter().next().unwrap();
+        assert!(de.isoelectric_point() < 4.0, "DE pI={}", de.isoelectric_point());
+        assert!(de.net_charge_at_ph(7.4) < -1.5);
     }
 }

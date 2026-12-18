@@ -1,14 +1,26 @@
-//! Natural-abundance isotopic distribution calculator for mass spectrometry.
+//! Natural-abundance and isotopologue (SILAC / deuterated) isotopic
+//! distribution calculator for mass spectrometry.
 //!
-//! Uses polynomial convolution with binary exponentiation over nominal-mass
-//! bins, tracking probability-weighted exact centroid masses per peak (the
-//! standard Rockwood / Kubinyi approach). Runs in well under a millisecond
-//! even for large peptides and heavy halogen/metal-containing molecules.
+//! Supports two resolution modes:
+//! - [`Resolution::Unit`]: nominal-mass-binned probability-weighted centroid
+//!   peaks via binary-exponentiation polynomial convolution (Rockwood / Kubinyi).
+//! - [`Resolution::HighRes`]: fine-structure convolution resolving sub-Da
+//!   mass-defect splittings (e.g. `¹⁵N` vs `³³S` vs `¹³C` vs `²H` at M+1, and
+//!   `³⁴S` vs `¹⁸O` vs `¹³C₂` at M+2, as seen on Orbitrap / FT-ICR instruments).
 
 use std::collections::BTreeMap;
 
 use super::properties::ELECTRON;
 use super::{Element, Molecule};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Resolution {
+    /// Nominal-Da binned centroid peaks (standard quadrupole / TOF view).
+    #[default]
+    Unit,
+    /// Fine-structure peaks resolving mass-defect splittings (Orbitrap / FT-ICR).
+    HighRes,
+}
 
 /// One peak in a simulated isotopic cluster.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,15 +41,78 @@ pub struct IsotopePattern {
 }
 
 impl IsotopePattern {
-    /// Formatted MS peak list, e.g. `112.0080 (100.0%), 114.0050 (32.0%), 113.0113 (6.5%)`
-    /// ordered by ascending m/z.
+    /// Formatted MS peak list ordered by ascending m/z.
     pub fn summary(&self, max_peaks: usize) -> String {
-        self.peaks
-            .iter()
-            .take(max_peaks)
-            .map(|p| format!("{:.4} ({:.1}%)", p.mz, p.relative))
+        // Show the most intense peaks, sorted back by ascending m/z.
+        let mut idx: Vec<usize> = (0..self.peaks.len()).collect();
+        idx.sort_by(|&a, &b| {
+            self.peaks[b]
+                .relative
+                .partial_cmp(&self.peaks[a].relative)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        idx.truncate(max_peaks);
+        idx.sort_unstable();
+        idx.into_iter()
+            .map(|i| {
+                let p = self.peaks[i];
+                format!("{:.4} ({:.1}%)", p.mz, p.relative)
+            })
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+/// Elemental composition separating natural-abundance atoms from explicitly
+/// isotope-labeled atoms (e.g. `¹³C`, `²H`/D, `¹⁵N`, `¹⁸O` in SILAC / internal
+/// standards).
+#[derive(Clone, Debug, Default)]
+pub struct Composition {
+    /// Natural-abundance atoms (convolved with natural isotope distributions).
+    pub natural: BTreeMap<Element, u32>,
+    /// Explicitly isotope-labeled atoms contributing 100% of their exact nuclide mass.
+    pub labeled: BTreeMap<(Element, u16), u32>,
+}
+
+impl Composition {
+    /// Total hydrogen count (natural + labeled `¹H`/`²H`/`³H`).
+    pub fn total_h(&self) -> u32 {
+        let nat = self.natural.get(&Element::H).copied().unwrap_or(0);
+        let lab: u32 = self.labeled.iter().filter(|&(&(e, _), _)| e == Element::H).map(|(_, &n)| n).sum();
+        nat + lab
+    }
+
+    /// Exact sum of fixed nuclide masses from explicitly labeled atoms.
+    pub fn fixed_mass(&self) -> f64 {
+        self.labeled.iter().map(|(&(el, m), &n)| n as f64 * nuclide_mass(el, m)).sum()
+    }
+}
+
+/// Exact NIST nuclide mass (u) for element `el` with mass number `mass_number`.
+/// Falls back to `mass_number as f64` for rare unlisted isotopes.
+pub fn nuclide_mass(el: Element, mass_number: u16) -> f64 {
+    // Check natural table first (matches exact nominal integer rounding).
+    for &(_, mass, _) in isotopes_of(el) {
+        if mass.round() as u16 == mass_number {
+            return mass;
+        }
+    }
+    // Common radioactive / tracer isotopes not in natural abundance tables.
+    match (el.number(), mass_number) {
+        (1, 3) => 3.01604928132,   // ³H (Tritium)
+        (6, 11) => 11.0114326,     // ¹¹C (PET)
+        (6, 14) => 14.003241988,   // ¹⁴C
+        (7, 13) => 13.00573861,    // ¹³N
+        (8, 15) => 15.0030656,     // ¹⁵O
+        (9, 18) => 18.0009373,     // ¹⁸F (FDG PET)
+        (15, 32) => 31.97390764,   // ³²P
+        (15, 33) => 32.9717257,    // ³³P
+        (16, 35) => 34.96903231,   // ³⁵S
+        (53, 123) => 122.905589,   // ¹²³I
+        (53, 125) => 124.9046302,  // ¹²⁵I
+        (53, 131) => 130.906126,   // ¹³¹I
+        _ if el.monoisotopic_mass().round() as u16 == mass_number => el.monoisotopic_mass(),
+        _ => mass_number as f64,
     }
 }
 
@@ -133,13 +208,13 @@ fn isotopes_of(el: Element) -> &'static [(u16, f64, f64)] {
     }
 }
 
-/// Internal distribution binned by nominal Da offset from lightest peak:
+/// Internal unit-resolution distribution binned by nominal Da offset:
 /// `(probability, probability_weighted_mass_sum)`.
 type Dist = Vec<(f64, f64)>;
 
 const PRUNE: f64 = 1e-7;
 
-fn convolve(a: &Dist, b: &Dist) -> Dist {
+fn convolve_unit(a: &Dist, b: &Dist) -> Dist {
     if a.is_empty() || b.is_empty() {
         return Vec::new();
     }
@@ -166,22 +241,22 @@ fn convolve(a: &Dist, b: &Dist) -> Dist {
     out
 }
 
-fn pow_dist(base: &Dist, mut exp: u32) -> Dist {
+fn pow_unit(base: &Dist, mut exp: u32) -> Dist {
     let mut acc: Dist = vec![(1.0, 0.0)];
     let mut cur = base.clone();
     while exp > 0 {
         if exp & 1 == 1 {
-            acc = convolve(&acc, &cur);
+            acc = convolve_unit(&acc, &cur);
         }
         exp >>= 1;
         if exp > 0 {
-            cur = convolve(&cur, &cur);
+            cur = convolve_unit(&cur, &cur);
         }
     }
     acc
 }
 
-fn element_dist(el: Element) -> Dist {
+fn element_dist_unit(el: Element) -> Dist {
     let iso = isotopes_of(el);
     if iso.is_empty() {
         return vec![(1.0, el.monoisotopic_mass())];
@@ -196,89 +271,214 @@ fn element_dist(el: Element) -> Dist {
     dist
 }
 
-/// Extract elemental counts (including implicit hydrogens) from a molecule.
+/// High-resolution fine-structure peak list: `(exact_mass, probability)`,
+/// sorted by ascending mass.
+type FineDist = Vec<(f64, f64)>;
+
+const FINE_MERGE_DA: f64 = 0.0005;
+const FINE_PRUNE: f64 = 1e-5;
+const FINE_MAX_PEAKS: usize = 96;
+
+fn merge_fine(mut raw: FineDist) -> FineDist {
+    raw.retain(|&(_, p)| p >= FINE_PRUNE);
+    if raw.is_empty() {
+        return raw;
+    }
+    raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: FineDist = Vec::with_capacity(raw.len());
+    for (m, p) in raw {
+        if let Some(last) = merged.last_mut()
+            && (m - last.0).abs() <= FINE_MERGE_DA
+        {
+            let total = last.1 + p;
+            last.0 = (last.0 * last.1 + m * p) / total;
+            last.1 = total;
+            continue;
+        }
+        merged.push((m, p));
+    }
+    if merged.len() > FINE_MAX_PEAKS {
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+        merged.truncate(FINE_MAX_PEAKS);
+        merged.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    merged
+}
+
+fn convolve_fine(a: &FineDist, b: &FineDist) -> FineDist {
+    let mut out = Vec::with_capacity(a.len() * b.len());
+    for &(ma, pa) in a {
+        for &(mb, pb) in b {
+            let p = pa * pb;
+            if p >= FINE_PRUNE {
+                out.push((ma + mb, p));
+            }
+        }
+    }
+    merge_fine(out)
+}
+
+fn pow_fine(base: &FineDist, mut exp: u32) -> FineDist {
+    let mut acc: FineDist = vec![(0.0, 1.0)];
+    let mut cur = base.clone();
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = convolve_fine(&acc, &cur);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            cur = convolve_fine(&cur, &cur);
+        }
+    }
+    acc
+}
+
+fn element_dist_fine(el: Element) -> FineDist {
+    let iso = isotopes_of(el);
+    if iso.is_empty() {
+        return vec![(el.monoisotopic_mass(), 1.0)];
+    }
+    iso.iter().map(|&(_, m, p)| (m, p)).collect()
+}
+
+/// Extract elemental & isotope composition (expanding any superatoms first).
 /// Returns `None` if the molecule contains generic R-groups or has no atoms.
-pub fn element_counts(mol: &Molecule) -> Option<BTreeMap<Element, u32>> {
-    if mol.atom_count() == 0 {
+pub fn composition(mol: &Molecule) -> Option<Composition> {
+    let expanded = if mol.has_superatoms() {
+        std::borrow::Cow::Owned(mol.expand_superatoms())
+    } else {
+        std::borrow::Cow::Borrowed(mol)
+    };
+    let m = expanded.as_ref();
+    if m.atom_count() == 0 {
         return None;
     }
-    let mut counts: BTreeMap<Element, u32> = BTreeMap::new();
-    for (id, atom) in mol.atoms() {
+    let mut comp = Composition::default();
+    for (id, atom) in m.atoms() {
         if atom.is_generic() {
             return None;
         }
-        *counts.entry(atom.element).or_default() += 1;
-        let h = mol.implicit_h(id) as u32;
+        if let Some(iso) = atom.isotope {
+            *comp.labeled.entry((atom.element, iso)).or_default() += 1;
+        } else {
+            *comp.natural.entry(atom.element).or_default() += 1;
+        }
+        let h = m.implicit_h(id) as u32;
         if h > 0 {
-            *counts.entry(Element::H).or_default() += h;
+            *comp.natural.entry(Element::H).or_default() += h;
         }
     }
-    Some(counts)
+    Some(comp)
 }
 
-/// Compute the natural-abundance isotopic pattern from element counts and net
-/// charge (`0` = neutral masses, `≠ 0` = ion `m/z` with electron adjustment).
-///
-/// Peaks below `min_relative` percent of the base peak are omitted.
-pub fn distribution(counts: &BTreeMap<Element, u32>, charge: i32, min_relative: f64) -> IsotopePattern {
-    let mut dist: Dist = vec![(1.0, 0.0)];
-    for (&el, &n) in counts {
-        if n == 0 {
-            continue;
-        }
-        let ed = element_dist(el);
-        let pd = pow_dist(&ed, n);
-        dist = convolve(&dist, &pd);
-    }
+/// Compute the isotopic pattern for `comp`, net `charge`, and `resolution`.
+pub fn distribution(
+    comp: &Composition,
+    charge: i32,
+    min_relative: f64,
+    resolution: Resolution,
+) -> IsotopePattern {
+    let fixed = comp.fixed_mass();
+    let z_div = if charge == 0 { 1.0 } else { charge.unsigned_abs() as f64 };
+    let electron_shift = -(charge as f64) * ELECTRON;
 
-    let max_prob = dist.iter().map(|&(p, _)| p).fold(0.0_f64, f64::max);
+    let raw_peaks: Vec<(f64, f64)> = match resolution {
+        Resolution::Unit => {
+            let mut dist: Dist = vec![(1.0, 0.0)];
+            for (&el, &n) in &comp.natural {
+                if n == 0 {
+                    continue;
+                }
+                let ed = element_dist_unit(el);
+                let pd = pow_unit(&ed, n);
+                dist = convolve_unit(&dist, &pd);
+            }
+            dist.into_iter().filter(|&(p, _)| p > 0.0).map(|(p, m_sum)| (m_sum / p + fixed, p)).collect()
+        }
+        Resolution::HighRes => {
+            let mut dist: FineDist = vec![(0.0, 1.0)];
+            for (&el, &n) in &comp.natural {
+                if n == 0 {
+                    continue;
+                }
+                let ed = element_dist_fine(el);
+                let pd = pow_fine(&ed, n);
+                dist = convolve_fine(&dist, &pd);
+            }
+            dist.into_iter().map(|(m, p)| (m + fixed, p)).collect()
+        }
+    };
+
+    let max_prob = raw_peaks.iter().map(|&(_, p)| p).fold(0.0_f64, f64::max);
     if max_prob <= 0.0 {
         return IsotopePattern { charge, peaks: Vec::new() };
     }
 
-    let z_div = if charge == 0 { 1.0 } else { charge.unsigned_abs() as f64 };
-    let electron_shift = -(charge as f64) * ELECTRON;
-
-    let peaks = dist
+    let peaks = raw_peaks
         .into_iter()
-        .filter_map(|(p, m_sum)| {
-            if p <= 0.0 {
-                return None;
-            }
+        .filter_map(|(mass, p)| {
             let rel = 100.0 * p / max_prob;
             if rel < min_relative {
                 return None;
             }
-            let mass = m_sum / p + electron_shift;
-            Some(IsotopePeak { mz: mass / z_div, relative: rel, probability: p })
+            Some(IsotopePeak { mz: (mass + electron_shift) / z_div, relative: rel, probability: p })
         })
         .collect();
 
     IsotopePattern { charge, peaks }
 }
 
-/// Compute an adduct/ion isotopic pattern by applying signed element deltas
-/// (e.g. `[(Element::H, +2)]` with `charge = 2` for `[M+2H]²⁺`, or
-/// `[(Element::K, +1)]` with `charge = 1` for `[M+K]⁺`) to `base_counts`.
+/// Compute an adduct/ion isotopic pattern by applying signed natural-element
+/// deltas (e.g. `[(Element::H, +2)]` with `charge = 2` for `[M+2H]²⁺`, or
+/// `[(Element::N, +1), (Element::H, +4)]` for `[M+NH₄]⁺`).
 pub fn adduct_distribution(
-    base_counts: &BTreeMap<Element, u32>,
+    base: &Composition,
     deltas: &[(Element, i32)],
     charge: i32,
     min_relative: f64,
+    resolution: Resolution,
 ) -> Option<IsotopePattern> {
-    let mut counts = base_counts.clone();
+    let mut comp = base.clone();
     for &(el, d) in deltas {
-        let cur = counts.get(&el).copied().unwrap_or(0) as i32 + d;
-        if cur < 0 {
-            return None;
-        }
-        if cur == 0 {
-            counts.remove(&el);
+        if d >= 0 {
+            *comp.natural.entry(el).or_default() += d as u32;
         } else {
-            counts.insert(el, cur as u32);
+            let mut need = (-d) as u32;
+            let nat = comp.natural.get(&el).copied().unwrap_or(0);
+            let take_nat = nat.min(need);
+            if take_nat > 0 {
+                if nat == take_nat {
+                    comp.natural.remove(&el);
+                } else {
+                    comp.natural.insert(el, nat - take_nat);
+                }
+                need -= take_nat;
+            }
+            // If all remaining atoms of `el` are labeled (e.g. fully deuterated D-acid),
+            // remove from labeled atoms as well.
+            if need > 0 {
+                let keys: Vec<(Element, u16)> =
+                    comp.labeled.keys().copied().filter(|&(e, _)| e == el).collect();
+                for k in keys {
+                    if need == 0 {
+                        break;
+                    }
+                    let have = comp.labeled[&k];
+                    let take = have.min(need);
+                    if have == take {
+                        comp.labeled.remove(&k);
+                    } else {
+                        comp.labeled.insert(k, have - take);
+                    }
+                    need -= take;
+                }
+            }
+            if need > 0 {
+                return None;
+            }
         }
     }
-    Some(distribution(&counts, charge, min_relative))
+    Some(distribution(&comp, charge, min_relative, resolution))
 }
 
 #[cfg(test)]
@@ -289,10 +489,9 @@ mod tests {
     #[test]
     fn chlorobenzene_shows_classic_3_to_1_pattern() {
         let mol = io::decode(b"Clc1ccccc1", ChemFormat::Smiles).unwrap().molecule;
-        let counts = element_counts(&mol).unwrap();
-        let pat = distribution(&counts, 0, 0.5);
+        let comp = composition(&mol).unwrap();
+        let pat = distribution(&comp, 0, 0.5, Resolution::Unit);
         assert!(pat.peaks.len() >= 3);
-        // M (112.0080): 100%, M+1 (~113.0113): ~6.5%, M+2 (114.0050): ~32.2%
         assert!((pat.peaks[0].mz - 112.0080).abs() < 0.001, "{:?}", pat.peaks);
         assert!((pat.peaks[0].relative - 100.0).abs() < 0.1);
         assert!((pat.peaks[1].relative - 6.5).abs() < 0.4, "{:?}", pat.peaks[1]);
@@ -303,9 +502,8 @@ mod tests {
     #[test]
     fn dibromoethane_base_peak_is_m_plus_2() {
         let mol = io::decode(b"BrCCBr", ChemFormat::Smiles).unwrap().molecule;
-        let counts = element_counts(&mol).unwrap();
-        let pat = distribution(&counts, 0, 1.0);
-        // Classic 1:2:1 triplet: M (~51.4%), M+2 (100.0%), M+4 (~48.6%)
+        let comp = composition(&mol).unwrap();
+        let pat = distribution(&comp, 0, 1.0, Resolution::Unit);
         let m = pat.peaks.iter().find(|p| (p.mz - 185.8680).abs() < 0.02).unwrap();
         let m2 = pat.peaks.iter().find(|p| (p.mz - 187.8659).abs() < 0.02).unwrap();
         let m4 = pat.peaks.iter().find(|p| (p.mz - 189.8639).abs() < 0.02).unwrap();
@@ -315,20 +513,54 @@ mod tests {
     }
 
     #[test]
+    fn high_res_resolves_34s_from_13c2_and_15n_from_13c() {
+        // L-Cysteine (C3H7NO2S): at M+1, 15N (+0.9970) and 33S (+0.9994) split from 13C (+1.0034);
+        // at M+2, 34S (+1.9958) clearly splits from 18O (+2.0042) and 13C2 (+2.0067)!
+        let cys = io::decode(b"N[C@@H](CS)C(=O)O", ChemFormat::Smiles).unwrap().molecule;
+        let comp = composition(&cys).unwrap();
+        let hi = distribution(&comp, 0, 0.1, Resolution::HighRes);
+        let m0 = hi.peaks[0].mz;
+        let has_15n = hi.peaks.iter().any(|p| ((p.mz - m0) - 0.9970).abs() < 0.001);
+        let has_33s = hi.peaks.iter().any(|p| ((p.mz - m0) - 0.9994).abs() < 0.001);
+        let has_13c = hi.peaks.iter().any(|p| ((p.mz - m0) - 1.0034).abs() < 0.001);
+        let has_34s = hi.peaks.iter().any(|p| ((p.mz - m0) - 1.9958).abs() < 0.001);
+        let has_18o = hi.peaks.iter().any(|p| ((p.mz - m0) - 2.0042).abs() < 0.001);
+        assert!(has_15n && has_33s && has_13c && has_34s && has_18o, "high-res peaks: {:?}", hi.peaks);
+    }
+
+    #[test]
+    fn heavy_labeled_silac_shifts_mass_and_isotopes() {
+        // [13C6, 15N2]-L-Lysine: +8.0142 Da mass shift over unlabeled Lysine (146.1055 -> 154.1197)!
+        let mut lys = io::decode(b"N[C@@H](CCCCN)C(=O)O", ChemFormat::Smiles).unwrap().molecule;
+        let unlabeled = distribution(&composition(&lys).unwrap(), 0, 0.5, Resolution::Unit);
+        let ids: Vec<_> = lys.atoms().map(|(id, a)| (id, a.element)).collect();
+        for (id, el) in ids {
+            match el {
+                Element::C => lys.atom_mut(id).unwrap().isotope = Some(13),
+                Element::N => lys.atom_mut(id).unwrap().isotope = Some(15),
+                _ => {}
+            }
+        }
+        let labeled = distribution(&composition(&lys).unwrap(), 0, 0.5, Resolution::Unit);
+        let shift = labeled.peaks[0].mz - unlabeled.peaks[0].mz;
+        assert!((shift - 8.0142).abs() < 0.001, "expected +8.0142 Da SILAC shift, got {shift}");
+        // Since all C and N are 100% labeled, M+1 should be tiny (only H and O left)!
+        assert!(labeled.peaks.len() == 1 || labeled.peaks[1].relative < 1.0, "{:?}", labeled.peaks);
+    }
+
+    #[test]
     fn peptide_doubly_charged_and_potassium_adduct_patterns() {
         let enk = crate::chem::peptide::parse_candidates("YGGFL")[0].molecule().unwrap();
-        let counts = element_counts(&enk).unwrap();
+        let comp = composition(&enk).unwrap();
 
-        // [M+2H]2+: spacing ~0.5015 Da
-        let z2 = adduct_distribution(&counts, &[(Element::H, 2)], 2, 0.5).unwrap();
+        let z2 = adduct_distribution(&comp, &[(Element::H, 2)], 2, 0.5, Resolution::Unit).unwrap();
         assert!((z2.peaks[0].mz - 278.6419).abs() < 0.001, "{:?}", z2.peaks);
         assert!((z2.peaks[1].mz - z2.peaks[0].mz - 0.5015).abs() < 0.003);
         assert!((z2.peaks[1].relative - 32.7).abs() < 1.5, "{:?}", z2.peaks[1]);
 
-        // [M+K]+ includes 41K contribution at M+2 (~7.2% extra over pure C28H37N5O7)
         let k_el = Element::from_symbol("K").unwrap();
-        let mk = adduct_distribution(&counts, &[(k_el, 1)], 1, 0.5).unwrap();
-        let mh = adduct_distribution(&counts, &[(Element::H, 1)], 1, 0.5).unwrap();
+        let mk = adduct_distribution(&comp, &[(k_el, 1)], 1, 0.5, Resolution::Unit).unwrap();
+        let mh = adduct_distribution(&comp, &[(Element::H, 1)], 1, 0.5, Resolution::Unit).unwrap();
         assert!((mk.peaks[0].mz - 594.2325).abs() < 0.001, "{:?}", mk.peaks[0]);
         assert!(
             mk.peaks[2].relative > mh.peaks[2].relative + 6.0,

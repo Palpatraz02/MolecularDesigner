@@ -44,7 +44,14 @@ fn bond_type(order: BondOrder) -> u8 {
 }
 
 /// Write a molfile. Uses V2000, or V3000 when the molecule is too large.
+/// Collapsible superatoms are expanded so external readers get the exact graph.
 pub fn write_mol(mol: &Molecule, name: &str) -> String {
+    let expanded = if mol.has_superatoms() {
+        std::borrow::Cow::Owned(mol.expand_superatoms())
+    } else {
+        std::borrow::Cow::Borrowed(mol)
+    };
+    let mol = expanded.as_ref();
     let atoms: Vec<AtomId> = mol.atoms().map(|(id, _)| id).collect();
     let index = |a: AtomId| atoms.binary_search(&a).unwrap() + 1;
     let mut out = header(name);
@@ -60,6 +67,8 @@ pub fn write_mol(mol: &Molecule, name: &str) -> String {
 fn write_v2000(mol: &Molecule, atoms: &[AtomId], index: &dyn Fn(AtomId) -> usize, out: &mut String) {
     out.push_str(&format!("{:>3}{:>3}  0  0  0  0  0  0  0  0999 V2000\n", atoms.len(), mol.bond_count()));
     let mut charges = Vec::new();
+    let mut isotopes = Vec::new();
+    let mut radicals = Vec::new();
     for &a in atoms {
         let atom = mol.atom(a).unwrap();
         let (x, y) = file_coords(atom.pos);
@@ -71,6 +80,14 @@ fn write_v2000(mol: &Molecule, atoms: &[AtomId], index: &dyn Fn(AtomId) -> usize
         ));
         if atom.charge != 0 {
             charges.push((index(a), atom.charge));
+        }
+        if let Some(iso) = atom.isotope {
+            isotopes.push((index(a), iso));
+        }
+        if atom.radical > 0 {
+            // MDL V2000 RAD codes: 2 = doublet (monoradical), 3 = triplet (biradical).
+            let code = if atom.radical == 1 { 2 } else { 3 };
+            radicals.push((index(a), code));
         }
     }
     for (_, b) in mol.bonds() {
@@ -88,6 +105,20 @@ fn write_v2000(mol: &Molecule, atoms: &[AtomId], index: &dyn Fn(AtomId) -> usize
         }
         out.push('\n');
     }
+    for chunk in isotopes.chunks(8) {
+        out.push_str(&format!("M  ISO{:>3}", chunk.len()));
+        for (i, m) in chunk {
+            out.push_str(&format!(" {i:>3} {m:>3}"));
+        }
+        out.push('\n');
+    }
+    for chunk in radicals.chunks(8) {
+        out.push_str(&format!("M  RAD{:>3}", chunk.len()));
+        for (i, r) in chunk {
+            out.push_str(&format!(" {i:>3} {r:>3}"));
+        }
+        out.push('\n');
+    }
 }
 
 fn write_v3000(mol: &Molecule, atoms: &[AtomId], index: &dyn Fn(AtomId) -> usize, out: &mut String) {
@@ -99,8 +130,17 @@ fn write_v3000(mol: &Molecule, atoms: &[AtomId], index: &dyn Fn(AtomId) -> usize
         let atom = mol.atom(a).unwrap();
         let (x, y) = file_coords(atom.pos);
         let sym = atom.label.as_deref().unwrap_or_else(|| atom.element.symbol());
-        let charge = if atom.charge != 0 { format!(" CHG={}", atom.charge) } else { String::new() };
-        out.push_str(&format!("M  V30 {} {} {x:.4} {y:.4} 0 0{charge}\n", index(a), sym));
+        let mut extra = String::new();
+        if atom.charge != 0 {
+            extra.push_str(&format!(" CHG={}", atom.charge));
+        }
+        if let Some(iso) = atom.isotope {
+            extra.push_str(&format!(" MASS={iso}"));
+        }
+        if atom.radical > 0 {
+            extra.push_str(&format!(" RAD={}", if atom.radical == 1 { 2 } else { 3 }));
+        }
+        out.push_str(&format!("M  V30 {} {} {x:.4} {y:.4} 0 0{extra}\n", index(a), sym));
     }
     out.push_str("M  V30 END ATOM\nM  V30 BEGIN BOND\n");
     for (i, (_, b)) in mol.bonds().enumerate() {
@@ -244,8 +284,30 @@ fn read_record(lines: &[&str]) -> Result<Import, String> {
                     b.import.molecule.atom_mut(a).unwrap().charge = charge.clamp(-7, 7) as i8;
                 }
             }
-        } else if line.starts_with("M  RAD") {
-            b.import.warn("Radicals are not supported yet and were ignored");
+        } else if let Some(rest) = line.strip_prefix("M  ISO") {
+            let nums: Vec<i64> = rest.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            for pair in nums.get(1..).unwrap_or(&[]).chunks(2) {
+                if let [idx, mass] = *pair
+                    && mass > 0
+                    && let Some(&a) = atoms.get((idx - 1) as usize)
+                {
+                    b.import.molecule.atom_mut(a).unwrap().isotope = Some(mass as u16);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("M  RAD") {
+            let nums: Vec<i64> = rest.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            for pair in nums.get(1..).unwrap_or(&[]).chunks(2) {
+                if let [idx, code] = *pair
+                    && let Some(&a) = atoms.get((idx - 1) as usize)
+                {
+                    let r = match code {
+                        2 => 1,
+                        1 | 3 => 2,
+                        _ => 0,
+                    };
+                    b.import.molecule.atom_mut(a).unwrap().radical = r;
+                }
+            }
         }
     }
     Ok(b.finish())
@@ -286,7 +348,19 @@ fn read_v3000(lines: &[&str]) -> Result<Import, String> {
                     .find_map(|t| t.strip_prefix("CHG="))
                     .and_then(|c| c.parse::<i8>().ok())
                     .unwrap_or(0);
-                b.atom(id, element, Vec2::new(x, -y) / ANGSTROM_PER_BOND, charge);
+                let aid = b.atom(id, element, Vec2::new(x, -y) / ANGSTROM_PER_BOND, charge);
+                if let Some(mass) = rest.iter().find_map(|t| t.strip_prefix("MASS=")).and_then(|m| m.parse::<u16>().ok())
+                    && mass > 0
+                {
+                    b.import.molecule.atom_mut(aid).unwrap().isotope = Some(mass);
+                }
+                if let Some(code) = rest.iter().find_map(|t| t.strip_prefix("RAD=")).and_then(|r| r.parse::<u8>().ok()) {
+                    b.import.molecule.atom_mut(aid).unwrap().radical = match code {
+                        2 => 1,
+                        1 | 3 => 2,
+                        _ => 0,
+                    };
+                }
             }
             [_idx, kind, a, c, rest @ ..] if section == "BOND" => {
                 let order = match *kind {
@@ -396,5 +470,34 @@ mod tests {
         assert_eq!(m.fragments().len(), 2);
         let (lo, hi) = m.bounds().unwrap();
         assert!(hi.x - lo.x > 3.0);
+    }
+
+    #[test]
+    fn v2000_and_v3000_roundtrip_isotopes_and_radicals() {
+        let mut m = Molecule::new();
+        let mut c1 = Atom::new(Element::C, Vec2::ZERO);
+        c1.isotope = Some(13);
+        c1.radical = 1;
+        let mut c2 = Atom::new(Element::C, Vec2::new(1.0, 0.0));
+        c2.radical = 2;
+        let a = m.add_atom(c1);
+        let b = m.add_atom(c2);
+        m.add_bond(a, b, BondOrder::Single);
+
+        // V2000 round-trip
+        let v2 = write_mol(&m, "iso_rad");
+        let b2 = read(&v2).unwrap().molecule;
+        assert!(b2.atoms().any(|(_, x)| x.isotope == Some(13) && x.radical == 1));
+        assert!(b2.atoms().any(|(_, x)| x.isotope.is_none() && x.radical == 2));
+
+        // V3000 round-trip
+        let atoms: Vec<AtomId> = m.atoms().map(|(id, _)| id).collect();
+        let index = |id: AtomId| atoms.binary_search(&id).unwrap() + 1;
+        let mut v3 = header("iso_rad_v3");
+        write_v3000(&m, &atoms, &index, &mut v3);
+        v3.push_str("M  END\n");
+        let b3 = read(&v3).unwrap().molecule;
+        assert!(b3.atoms().any(|(_, x)| x.isotope == Some(13) && x.radical == 1));
+        assert!(b3.atoms().any(|(_, x)| x.isotope.is_none() && x.radical == 2));
     }
 }

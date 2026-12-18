@@ -24,6 +24,9 @@ pub struct TextId(u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ArrowId(u32);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BracketId(u32);
+
 impl AtomId {
     pub fn index(self) -> usize {
         self.0 as usize
@@ -48,6 +51,12 @@ impl ArrowId {
     }
 }
 
+impl BracketId {
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Atom {
     pub element: Element,
@@ -56,19 +65,63 @@ pub struct Atom {
     /// Optional generic / R-group label (e.g. `"R"`, `"R1"`, `"Ar"`, `"X"`).
     /// When `Some`, this atom is a generic placeholder rather than a concrete element.
     pub label: Option<String>,
+    /// Optional collapsible superatom abbreviation (e.g. `"Boc"`, `"Fmoc"`, `"Ph"`, `"CF3"`).
+    /// Unlike generic R-groups, superatoms expand to real atoms for formula, mass, SMILES & naming.
+    pub superatom: Option<String>,
+    /// Optional explicit isotope mass number (e.g. `Some(13)` for `¹³C`, `Some(2)` for `²H`/D).
+    pub isotope: Option<u16>,
+    /// Unpaired radical electrons (`0` = none, `1` = monoradical `•`, `2` = biradical/carbene `:`).
+    pub radical: u8,
+    /// Optional explicit override for attached implicit-H count (`None` = automatic from valence).
+    pub explicit_h: Option<u8>,
 }
 
 impl Atom {
     pub fn new(element: Element, pos: Vec2) -> Self {
-        Self { element, pos, charge: 0, label: None }
+        Self {
+            element,
+            pos,
+            charge: 0,
+            label: None,
+            superatom: None,
+            isotope: None,
+            radical: 0,
+            explicit_h: None,
+        }
     }
 
     pub fn rgroup(label: impl Into<String>, pos: Vec2) -> Self {
-        Self { element: Element::C, pos, charge: 0, label: Some(label.into()) }
+        Self {
+            element: Element::C,
+            pos,
+            charge: 0,
+            label: Some(label.into()),
+            superatom: None,
+            isotope: None,
+            radical: 0,
+            explicit_h: None,
+        }
+    }
+
+    pub fn superatom(abbrev: impl Into<String>, pos: Vec2) -> Self {
+        Self {
+            element: Element::C,
+            pos,
+            charge: 0,
+            label: None,
+            superatom: Some(abbrev.into()),
+            isotope: None,
+            radical: 0,
+            explicit_h: None,
+        }
     }
 
     pub fn is_generic(&self) -> bool {
         self.label.is_some()
+    }
+
+    pub fn is_superatom(&self) -> bool {
+        self.superatom.is_some()
     }
 }
 
@@ -89,6 +142,10 @@ pub enum ArrowKind {
     Retrosynthesis,
     /// Resonance double-headed arrow (`◀───▶`).
     Resonance,
+    /// Curved 2-electron mechanism arrow (double-barbed arc).
+    CurvedFull,
+    /// Curved 1-electron radical fishhook arrow (single-barbed arc).
+    CurvedFishhook,
 }
 
 impl ArrowKind {
@@ -97,17 +154,46 @@ impl ArrowKind {
             ArrowKind::Forward => ArrowKind::Equilibrium,
             ArrowKind::Equilibrium => ArrowKind::Retrosynthesis,
             ArrowKind::Retrosynthesis => ArrowKind::Resonance,
-            ArrowKind::Resonance => ArrowKind::Forward,
+            ArrowKind::Resonance => ArrowKind::CurvedFull,
+            ArrowKind::CurvedFull => ArrowKind::CurvedFishhook,
+            ArrowKind::CurvedFishhook => ArrowKind::Forward,
         }
+    }
+
+    pub fn is_reaction(self) -> bool {
+        matches!(self, ArrowKind::Forward | ArrowKind::Equilibrium | ArrowKind::Retrosynthesis)
+    }
+
+    pub fn is_curved(self) -> bool {
+        matches!(self, ArrowKind::CurvedFull | ArrowKind::CurvedFishhook)
     }
 }
 
-/// A reaction or resonance arrow on the canvas.
+/// A reaction, resonance, or curved electron-pushing arrow on the canvas.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Arrow {
     pub from: Vec2,
     pub to: Vec2,
     pub kind: ArrowKind,
+}
+
+/// Polymer / repeat-unit square bracket enclosure (`[ … ]ₙ`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bracket {
+    pub lo: Vec2,
+    pub hi: Vec2,
+    /// Repeat count or subscript label (e.g. `"n"`, `"m"`, `"4"`).
+    pub label: String,
+}
+
+impl Bracket {
+    pub fn normalized(a: Vec2, b: Vec2, label: impl Into<String>) -> Self {
+        Self {
+            lo: Vec2::new(a.x.min(b.x), a.y.min(b.y)),
+            hi: Vec2::new(a.x.max(b.x), a.y.max(b.y)),
+            label: label.into(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,10 +283,12 @@ pub struct Molecule {
     bonds: Vec<Option<Bond>>,
     texts: Vec<Option<TextLabel>>,
     arrows: Vec<Option<Arrow>>,
+    brackets: Vec<Option<Bracket>>,
     free_atoms: Vec<u32>,
     free_bonds: Vec<u32>,
     free_texts: Vec<u32>,
     free_arrows: Vec<u32>,
+    free_brackets: Vec<u32>,
     /// Lazily-built uniform-grid spatial index for O(1) hit-testing on large
     /// drawings. Cleared on every mutation; excluded from `Clone` and `PartialEq`.
     spatial: RefCell<Option<Box<SpatialGrid>>>,
@@ -214,10 +302,12 @@ impl Clone for Molecule {
             bonds: self.bonds.clone(),
             texts: self.texts.clone(),
             arrows: self.arrows.clone(),
+            brackets: self.brackets.clone(),
             free_atoms: self.free_atoms.clone(),
             free_bonds: self.free_bonds.clone(),
             free_texts: self.free_texts.clone(),
             free_arrows: self.free_arrows.clone(),
+            free_brackets: self.free_brackets.clone(),
             spatial: RefCell::new(None),
         }
     }
@@ -230,10 +320,12 @@ impl PartialEq for Molecule {
             && self.bonds == other.bonds
             && self.texts == other.texts
             && self.arrows == other.arrows
+            && self.brackets == other.brackets
             && self.free_atoms == other.free_atoms
             && self.free_bonds == other.free_bonds
             && self.free_texts == other.free_texts
             && self.free_arrows == other.free_arrows
+            && self.free_brackets == other.free_brackets
     }
 }
 
@@ -323,8 +415,56 @@ impl Molecule {
         self.arrows.len() - self.free_arrows.len()
     }
 
+    pub fn bracket_count(&self) -> usize {
+        self.brackets.len() - self.free_brackets.len()
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.atom_count() == 0 && self.text_count() == 0 && self.arrow_count() == 0
+        self.atom_count() == 0 && self.text_count() == 0 && self.arrow_count() == 0 && self.bracket_count() == 0
+    }
+
+    pub fn bracket(&self, id: BracketId) -> Option<&Bracket> {
+        self.brackets.get(id.index())?.as_ref()
+    }
+
+    pub fn bracket_mut(&mut self, id: BracketId) -> Option<&mut Bracket> {
+        self.invalidate_spatial();
+        self.brackets.get_mut(id.index())?.as_mut()
+    }
+
+    pub fn brackets(&self) -> impl Iterator<Item = (BracketId, &Bracket)> + '_ {
+        self.brackets.iter().enumerate().filter_map(|(i, b)| b.as_ref().map(|b| (BracketId(i as u32), b)))
+    }
+
+    pub fn add_bracket(&mut self, bracket: Bracket) -> BracketId {
+        self.invalidate_spatial();
+        if let Some(i) = self.free_brackets.pop() {
+            self.brackets[i as usize] = Some(bracket);
+            BracketId(i)
+        } else {
+            self.brackets.push(Some(bracket));
+            BracketId(self.brackets.len() as u32 - 1)
+        }
+    }
+
+    pub fn remove_bracket(&mut self, id: BracketId) -> Option<Bracket> {
+        self.invalidate_spatial();
+        let b = self.brackets.get_mut(id.index())?.take()?;
+        self.free_brackets.push(id.0);
+        Some(b)
+    }
+
+    /// Nearest polymer bracket whose left or right vertical arm is within `radius` of `p`.
+    pub fn bracket_near(&self, p: Vec2, radius: f64) -> Option<BracketId> {
+        self.brackets()
+            .map(|(id, b)| {
+                let d_left = dist_to_segment(p, b.lo, Vec2::new(b.lo.x, b.hi.y));
+                let d_right = dist_to_segment(p, Vec2::new(b.hi.x, b.lo.y), b.hi);
+                (id, d_left.min(d_right))
+            })
+            .filter(|&(_, d)| d <= radius)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id)
     }
 
     pub fn text(&self, id: TextId) -> Option<&TextLabel> {
@@ -515,7 +655,15 @@ impl Molecule {
     pub fn valence_state(&self, atom: AtomId) -> ValenceState {
         match self.atom(atom) {
             Some(a) if a.is_generic() => ValenceState::Unchecked,
-            Some(a) => valence::evaluate(a.element, a.charge, self.bond_order_sum(atom)),
+            Some(a) if a.is_superatom() => {
+                let used = self.bond_order_sum(atom);
+                if used <= 1 {
+                    ValenceState::Ok { implicit_h: 0 }
+                } else {
+                    ValenceState::Exceeded { used, max: 1 }
+                }
+            }
+            Some(a) => valence::evaluate_full(a.element, a.charge, self.bond_order_sum(atom), a.radical, a.explicit_h),
             None => ValenceState::Unchecked,
         }
     }
@@ -530,7 +678,10 @@ impl Molecule {
         if a.is_generic() {
             return 0;
         }
-        valence::spare_normal_valence(a.element, a.charge, self.bond_order_sum(atom))
+        if a.is_superatom() {
+            return 1 - self.bond_order_sum(atom) as i32;
+        }
+        valence::spare_normal_valence(a.element, a.charge, self.bond_order_sum(atom).saturating_add(a.radical))
     }
 
     pub fn valence_errors(&self) -> impl Iterator<Item = AtomId> + '_ {
@@ -540,7 +691,98 @@ impl Molecule {
     /// Explanation of an atom's valence error.
     pub fn describe_valence(&self, atom: AtomId) -> String {
         let a = self.atom(atom).expect("dangling atom id");
+        if let Some(ref sa) = a.superatom {
+            return match self.valence_state(atom) {
+                ValenceState::Exceeded { used, max } => {
+                    format!("{sa} can form at most {max} bond (this would give it {used})")
+                }
+                _ => format!("{sa} is valid"),
+            };
+        }
         valence::describe(a.element, a.charge, self.valence_state(atom))
+    }
+
+    pub fn has_superatoms(&self) -> bool {
+        self.atoms().any(|(_, a)| a.is_superatom())
+    }
+
+    /// Return a copy of `self` with every collapsible superatom abbreviation
+    /// (`Boc`, `Fmoc`, `Ph`, `CF3`…) expanded into its real atoms & bonds,
+    /// oriented cleanly along its attachment bond.
+    pub fn expand_superatoms(&self) -> Molecule {
+        let mut out = self.clone();
+        out.expand_superatoms_in_place(None);
+        out
+    }
+
+    /// Expand superatoms in place (restricted to `only` when `Some`, or all when `None`).
+    /// Returns `true` if at least one superatom was expanded.
+    pub fn expand_superatoms_in_place(&mut self, only: Option<&[AtomId]>) -> bool {
+        let targets: Vec<(AtomId, String, Vec2)> = self
+            .atoms()
+            .filter_map(|(id, a)| {
+                let sa = a.superatom.as_ref()?;
+                if only.is_some_and(|set| !set.contains(&id)) {
+                    return None;
+                }
+                Some((id, sa.clone(), a.pos))
+            })
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        let mut expanded_any = false;
+        for (sa_id, label, sa_pos) in targets {
+            let Some(def) = super::abbrev::lookup(&label) else { continue };
+            let Some((mut frag, attach)) = super::abbrev::build_fragment(def) else { continue };
+            let nbrs: Vec<(AtomId, BondOrder, BondStereo, bool)> = self
+                .bonds_of(sa_id)
+                .iter()
+                .filter_map(|&bid| {
+                    let b = self.bond(bid)?;
+                    let other = b.other(sa_id);
+                    Some((other, b.order, b.stereo, b.a == other))
+                })
+                .collect();
+
+            // Orient the fragment so it extends away from the attachment neighbor.
+            let attach_pos = frag.pos(attach);
+            if let Some(&(anchor, _, _, _)) = nbrs.first() {
+                let want_dir = (sa_pos - self.pos(anchor)).normalized();
+                // Average vector from attach to rest of fragment.
+                let sum = frag
+                    .atoms()
+                    .filter(|&(id, _)| id != attach)
+                    .fold(Vec2::ZERO, |acc, (_, a)| acc + (a.pos - attach_pos));
+                if sum.len() > 1e-4 {
+                    let cur_dir = sum.normalized();
+                    let angle = want_dir.angle() - cur_dir.angle();
+                    frag.transform(|p| attach_pos + (p - attach_pos).rotated(angle));
+                }
+            }
+            let shift = sa_pos - frag.pos(attach);
+            frag.transform(|p| p + shift);
+
+            self.remove_atom(sa_id);
+            let mut map = BTreeMap::new();
+            for (fid, atom) in frag.atoms() {
+                map.insert(fid, self.add_atom(atom.clone()));
+            }
+            for (_, b) in frag.bonds() {
+                let id = self.add_bond(map[&b.a], map[&b.b], b.order);
+                self.bond_mut(id).unwrap().stereo = b.stereo;
+            }
+            let new_attach = map[&attach];
+            for (other, order, stereo, other_was_a) in nbrs {
+                if self.contains_atom(other) {
+                    let (a, b) = if other_was_a { (other, new_attach) } else { (new_attach, other) };
+                    let bid = self.add_bond(a, b, order);
+                    self.bond_mut(bid).unwrap().stereo = stereo;
+                }
+            }
+            expanded_any = true;
+        }
+        expanded_any
     }
 
     /// Nearest atom within `radius` of `p`, optionally ignoring one atom.
@@ -895,6 +1137,10 @@ impl Molecule {
             points.push(a.from);
             points.push(a.to);
         }
+        for (_, br) in self.brackets() {
+            points.push(br.lo);
+            points.push(br.hi);
+        }
         let first = *points.first()?;
         Some(points.iter().fold((first, first), |(lo, hi), p| {
             (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y)))
@@ -936,9 +1182,12 @@ impl Molecule {
         for (_, a) in other.arrows() {
             self.add_arrow(a.clone());
         }
+        for (_, br) in other.brackets() {
+            self.add_bracket(br.clone());
+        }
     }
 
-    /// Apply a coordinate transform to every atom, text annotation and arrow.
+    /// Apply a coordinate transform to every atom, text annotation, arrow and bracket.
     pub fn transform(&mut self, f: impl Fn(Vec2) -> Vec2) {
         self.invalidate_spatial();
         for atom in self.atoms.iter_mut().flatten() {
@@ -950,6 +1199,12 @@ impl Molecule {
         for arrow in self.arrows.iter_mut().flatten() {
             arrow.from = f(arrow.from);
             arrow.to = f(arrow.to);
+        }
+        for br in self.brackets.iter_mut().flatten() {
+            let a = f(br.lo);
+            let b = f(br.hi);
+            br.lo = Vec2::new(a.x.min(b.x), a.y.min(b.y));
+            br.hi = Vec2::new(a.x.max(b.x), a.y.max(b.y));
         }
     }
 
@@ -963,12 +1218,18 @@ impl Molecule {
     }
 
     pub fn formula(&self) -> Formula {
+        let expanded = if self.has_superatoms() {
+            Cow::Owned(self.expand_superatoms())
+        } else {
+            Cow::Borrowed(self)
+        };
+        let m = expanded.as_ref();
         let mut counts: BTreeMap<Cow<'static, str>, u32> = BTreeMap::new();
         let mut mass = 0.0;
         let mut charge = 0i32;
         let mut has_generic = false;
         let h_mass = Element::H.data().mass;
-        for (id, atom) in self.atoms() {
+        for (id, atom) in m.atoms() {
             if let Some(ref lbl) = atom.label {
                 has_generic = true;
                 *counts.entry(Cow::Owned(lbl.clone())).or_default() += 1;
@@ -976,10 +1237,18 @@ impl Molecule {
                 continue;
             }
             let d = atom.element.data();
-            *counts.entry(Cow::Borrowed(d.symbol)).or_default() += 1;
-            mass += d.mass;
+            let sym = if atom.element == Element::H && atom.isotope == Some(2) {
+                Cow::Borrowed("D")
+            } else {
+                Cow::Borrowed(d.symbol)
+            };
+            *counts.entry(sym).or_default() += 1;
+            mass += match atom.isotope {
+                Some(iso) => super::isotope::nuclide_mass(atom.element, iso),
+                None => d.mass,
+            };
             charge += atom.charge as i32;
-            let h = self.implicit_h(id) as u32;
+            let h = m.implicit_h(id) as u32;
             if h > 0 {
                 *counts.entry(Cow::Borrowed("H")).or_default() += h;
                 mass += h as f64 * h_mass;

@@ -93,29 +93,35 @@ pub fn double_bond_side(mol: &Molecule, id: BondId, bond: &Bond) -> Option<f64> 
     (score != 0.0).then_some(score.signum())
 }
 
-/// How an atom's label reads: element symbol (or generic R-group label),
-/// attached hydrogens (on the side away from the bonds: HO–, –OH, H₂O) and charge.
+/// How an atom's label reads: optional isotope mass number, element symbol
+/// (or generic R-group / superatom label), attached hydrogens (on the side away
+/// from the bonds: HO–, –OH, H₂O), formal charge, and radical dots (`•` / `:`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AtomLabel {
     pub symbol: Cow<'static, str>,
     pub h_count: u8,
     pub h_left: bool,
     pub charge: i8,
+    pub isotope: Option<u16>,
+    pub radical: u8,
     pub generic: bool,
+    pub superatom: bool,
 }
 
 impl AtomLabel {
     /// Byte offset of the element symbol in [`AtomLabel::plain`].
     pub fn symbol_offset(&self) -> usize {
+        let iso_len = self.isotope.map_or(0, |m| m.to_string().len());
         match (self.h_left, self.h_count) {
-            (false, _) | (true, 0) => 0,
-            (true, 1) => 1,
-            (true, n) => 1 + n.to_string().len(),
+            (false, _) | (true, 0) => iso_len,
+            (true, 1) => 1 + iso_len,
+            (true, n) => 1 + n.to_string().len() + iso_len,
         }
     }
 
-    /// Plain text such as "OH", "H2N", "NH3+".
+    /// Plain text such as "OH", "H2N", "NH3+", "13CH3", "CH3•".
     pub fn plain(&self) -> String {
+        let iso = self.isotope.map_or_else(String::new, |m| m.to_string());
         let h = match self.h_count {
             0 => String::new(),
             1 => "H".into(),
@@ -128,16 +134,27 @@ impl AtomLabel {
             c if c > 0 => format!("{c}+"),
             c => format!("{}-", -c),
         };
+        let rad = match self.radical {
+            0 => "",
+            1 => "•",
+            _ => ":",
+        };
         if self.h_left {
-            format!("{h}{}{charge}", self.symbol)
+            format!("{h}{iso}{}{charge}{rad}", self.symbol)
         } else {
-            format!("{}{h}{charge}", self.symbol)
+            format!("{iso}{}{h}{charge}{rad}", self.symbol)
         }
     }
 }
 
 /// Label of an atom, or `None` for a skeletal carbon (drawn as a vertex).
 pub fn atom_label(mol: &Molecule, id: AtomId) -> Option<AtomLabel> {
+    atom_label_opts(mol, id, false)
+}
+
+/// Like [`atom_label`], optionally displaying terminal methyl carbons (`CH₃`)
+/// when `show_terminal_carbons` is true.
+pub fn atom_label_opts(mol: &Molecule, id: AtomId, show_terminal_carbons: bool) -> Option<AtomLabel> {
     let atom = mol.atom(id)?;
     if let Some(ref lbl) = atom.label {
         return Some(AtomLabel {
@@ -145,11 +162,37 @@ pub fn atom_label(mol: &Molecule, id: AtomId) -> Option<AtomLabel> {
             h_count: 0,
             h_left: false,
             charge: atom.charge,
+            isotope: None,
+            radical: atom.radical,
             generic: true,
+            superatom: false,
+        });
+    }
+    if let Some(ref sa) = atom.superatom {
+        return Some(AtomLabel {
+            symbol: Cow::Owned(sa.clone()),
+            h_count: 0,
+            h_left: false,
+            charge: 0,
+            isotope: None,
+            radical: 0,
+            generic: false,
+            superatom: true,
         });
     }
     let degree = mol.degree(id);
-    if atom.element == crate::chem::Element::C && atom.charge == 0 && degree != 0 {
+    let is_terminal_methyl = show_terminal_carbons
+        && atom.element == crate::chem::Element::C
+        && degree == 1
+        && mol.bond_order_sum(id) == 1;
+    let must_show = atom.element != crate::chem::Element::C
+        || atom.charge != 0
+        || degree == 0
+        || atom.isotope.is_some()
+        || atom.radical > 0
+        || atom.explicit_h.is_some()
+        || is_terminal_methyl;
+    if !must_show {
         return None;
     }
     let h_left = if degree == 0 {
@@ -158,12 +201,20 @@ pub fn atom_label(mol: &Molecule, id: AtomId) -> Option<AtomLabel> {
         let sum = mol.neighbors(id).fold(Vec2::ZERO, |acc, (_, n)| acc + (mol.pos(n) - atom.pos).normalized());
         sum.x > 0.1
     };
+    let (symbol, isotope) = if atom.element == crate::chem::Element::H && atom.isotope == Some(2) {
+        (Cow::Borrowed("D"), None)
+    } else {
+        (Cow::Borrowed(atom.element.symbol()), atom.isotope)
+    };
     Some(AtomLabel {
-        symbol: Cow::Borrowed(atom.element.symbol()),
+        symbol,
         h_count: mol.implicit_h(id),
         h_left,
         charge: atom.charge,
+        isotope,
+        radical: atom.radical,
         generic: false,
+        superatom: false,
     })
 }
 

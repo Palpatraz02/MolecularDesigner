@@ -8,7 +8,10 @@ use std::collections::HashMap;
 use gtk::prelude::*;
 use gtk::{gdk, graphene, gsk, pango};
 
-use crate::chem::{Arrow, ArrowKind, Atom, AtomId, Bond, BondId, BondOrder, BondStereo, Element, Molecule, TextId, depiction, valence};
+use crate::chem::{
+    Arrow, ArrowKind, Atom, AtomId, Bond, BondId, BondOrder, BondStereo, BracketId, Element, Molecule, TextId,
+    depiction, valence,
+};
 use crate::editor::{Editor, Target};
 use crate::geom::Vec2;
 
@@ -96,19 +99,63 @@ fn generic_markup(sym: &str) -> String {
     }
 }
 
+/// Format a superatom abbreviation (e.g. `"CO2Et"` → `"CO<sub>2</sub>Et"`,
+/// `"CF3"` → `"CF<sub>3</sub>"`, `"Boc"` → `"Boc"`) as escaped Pango markup.
+fn superatom_markup(sym: &str) -> String {
+    let mut out = String::new();
+    let mut chars = sym.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            out.push_str("<sub>");
+            out.push(c);
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_digit() {
+                    out.push(d);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            out.push_str("</sub>");
+        } else {
+            out.push_str(&gtk::glib::markup_escape_text(&c.to_string()));
+        }
+    }
+    out
+}
+
 /// Pango markup for an atom label, or `None` for a plain skeletal carbon.
-/// Returns (markup, byte offset of the element symbol in the plain text, symbol byte length, generic).
-fn label_markup(mol: &Molecule, id: AtomId) -> Option<(String, usize, usize, bool)> {
-    let label = depiction::atom_label(mol, id)?;
-    let charge = if label.charge != 0 {
-        format!("<sup>{}</sup>", valence::charge_label(label.charge))
-    } else {
-        String::new()
+/// Returns (markup, byte offset of the element symbol in the plain text, symbol byte length, neutral_fg).
+fn label_markup(mol: &Molecule, id: AtomId, show_terminal_carbons: bool) -> Option<(String, usize, usize, bool)> {
+    let label = depiction::atom_label_opts(mol, id, show_terminal_carbons)?;
+    let rad_str = match label.radical {
+        1 => "•",
+        2 => ":",
+        _ => "",
+    };
+    let sup_right = match (label.charge != 0, !rad_str.is_empty()) {
+        (true, true) => format!("<sup>{rad_str}{}</sup>", valence::charge_label(label.charge)),
+        (true, false) => format!("<sup>{}</sup>", valence::charge_label(label.charge)),
+        (false, true) => format!("<sup>{rad_str}</sup>"),
+        (false, false) => String::new(),
     };
     if label.generic {
         let sym_markup = generic_markup(&label.symbol);
-        return Some((format!("{sym_markup}{charge}"), 0, label.symbol.len(), true));
+        return Some((format!("{sym_markup}{sup_right}"), 0, label.symbol.len(), true));
     }
+    if label.superatom {
+        let sym_markup = superatom_markup(&label.symbol);
+        return Some((format!("{sym_markup}{sup_right}"), 0, label.symbol.len(), true));
+    }
+    // Deuterium is already depicted as "D"; other isotopes get a left superscript mass number.
+    let (iso_markup, iso_plain_len) = match label.isotope {
+        Some(m) if label.symbol != "D" => {
+            let s = m.to_string();
+            let len = s.len();
+            (format!("<sup>{s}</sup>"), len)
+        }
+        _ => (String::new(), 0),
+    };
     let h_text = match label.h_count {
         0 => String::new(),
         1 => "H".to_string(),
@@ -117,9 +164,14 @@ fn label_markup(mol: &Molecule, id: AtomId) -> Option<(String, usize, usize, boo
     let symbol = &label.symbol;
     let sym_len = symbol.len();
     Some(if label.h_left {
-        (format!("{h_text}{symbol}{charge}"), label.symbol_offset(), sym_len, false)
+        (
+            format!("{h_text}{iso_markup}{symbol}{sup_right}"),
+            label.symbol_offset() + iso_plain_len,
+            sym_len,
+            false,
+        )
     } else {
-        (format!("{symbol}{h_text}{charge}"), 0, sym_len, false)
+        (format!("{iso_markup}{symbol}{h_text}{sup_right}"), iso_plain_len, sym_len, false)
     })
 }
 
@@ -133,8 +185,9 @@ fn build_label(
     view: &View,
     font_px: f64,
     theme: &Theme,
+    show_terminal_carbons: bool,
 ) -> Option<Label> {
-    let (markup, sym_start, sym_len, generic) = label_markup(mol, id)?;
+    let (markup, sym_start, sym_len, neutral_fg) = label_markup(mol, id, show_terminal_carbons)?;
     let layout = pango::Layout::new(ctx);
     layout.set_font_description(Some(font));
     layout.set_markup(&markup);
@@ -151,7 +204,7 @@ fn build_label(
     // are about 0.72 em tall, so their middle is 0.36 em above the baseline.
     let origin = Vec2::new(centre.x - (sym_left + sym_right) / 2.0, centre.y - baseline + 0.36 * font_px);
     let radius = ((sym_right - sym_left) / 2.0).max(0.36 * font_px) + 0.14 * font_px;
-    let color = if generic { theme.fg } else { element_color(atom.element, theme) };
+    let color = if neutral_fg { theme.fg } else { element_color(atom.element, theme) };
     Some(Label { layout, origin, radius, color })
 }
 
@@ -368,6 +421,45 @@ fn draw_arrow_geom(snapshot: &gtk::Snapshot, from: Vec2, to: Vec2, kind: ArrowKi
             lines.line_to(to.x as f32, to.y as f32);
             lines.line_to((back - n * wing * 0.65).x as f32, (back - n * wing * 0.65).y as f32);
         }
+        ArrowKind::CurvedFull | ArrowKind::CurvedFishhook => {
+            // Smooth quadratic Bézier arc bowing perpendicular to the chord.
+            let mid = (from + to) / 2.0;
+            let ctrl = mid - n * (len * 0.42);
+            let steps = 20;
+            let eval = |t: f64| {
+                let u = 1.0 - t;
+                from * (u * u) + ctrl * (2.0 * u * t) + to * (t * t)
+            };
+            let end_dir = (to - ctrl).normalized();
+            let stop_t = if kind == ArrowKind::CurvedFull { 0.94 } else { 1.0 };
+            for i in 0..=steps {
+                let t = stop_t * (i as f64 / steps as f64);
+                let p = eval(t);
+                if i == 0 {
+                    lines.move_to(p.x as f32, p.y as f32);
+                } else {
+                    lines.line_to(p.x as f32, p.y as f32);
+                }
+            }
+            let hlen = (0.22 * scale).min(len * 0.35).max(5.5);
+            let hw = hlen * 0.44;
+            if kind == ArrowKind::CurvedFull {
+                let base = to - end_dir * hlen;
+                let ep = end_dir.perp();
+                fills.move_to(to.x as f32, to.y as f32);
+                fills.line_to((base + ep * hw).x as f32, (base + ep * hw).y as f32);
+                fills.line_to((base + end_dir * (hlen * 0.22)).x as f32, (base + end_dir * (hlen * 0.22)).y as f32);
+                fills.line_to((base - ep * hw).x as f32, (base - ep * hw).y as f32);
+                fills.close();
+                has_fill = true;
+            } else {
+                // Single-barbed fishhook on the convex (outer) side of the arc.
+                let ep = end_dir.perp();
+                let barb = to - end_dir * hlen - ep * (hw * 1.15);
+                lines.move_to(to.x as f32, to.y as f32);
+                lines.line_to(barb.x as f32, barb.y as f32);
+            }
+        }
     }
     snapshot.append_stroke(&lines.to_path(), &stroke(lw), color);
     if has_fill {
@@ -379,11 +471,37 @@ fn draw_arrow(snapshot: &gtk::Snapshot, arrow: &Arrow, view: &View, lw: f64, col
     draw_arrow_geom(snapshot, view.to_screen(arrow.from), view.to_screen(arrow.to), arrow.kind, view.scale, lw, color);
 }
 
+fn draw_bracket_geom(snapshot: &gtk::Snapshot, lo: Vec2, hi: Vec2, scale: f64, lw: f64, color: &gdk::RGBA) {
+    let x0 = lo.x.min(hi.x);
+    let x1 = lo.x.max(hi.x);
+    let y0 = lo.y.min(hi.y);
+    let y1 = lo.y.max(hi.y);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w < 4.0 || h < 4.0 {
+        return;
+    }
+    let tick = (0.24 * scale).min(w * 0.28).max(5.0);
+    let pb = gsk::PathBuilder::new();
+    // Left square bracket [
+    pb.move_to((x0 + tick) as f32, y0 as f32);
+    pb.line_to(x0 as f32, y0 as f32);
+    pb.line_to(x0 as f32, y1 as f32);
+    pb.line_to((x0 + tick) as f32, y1 as f32);
+    // Right square bracket ]
+    pb.move_to((x1 - tick) as f32, y0 as f32);
+    pb.line_to(x1 as f32, y0 as f32);
+    pb.line_to(x1 as f32, y1 as f32);
+    pb.line_to((x1 - tick) as f32, y1 as f32);
+    snapshot.append_stroke(&pb.to_path(), &stroke(lw), color);
+}
+
 /// A molecule laid out for drawing: labels and text annotations are shaped once
 /// per frame and shared by bond clipping, drawing and bounds computation.
 pub struct Structure {
     labels: HashMap<AtomId, Label>,
     texts: HashMap<TextId, LaidText>,
+    bracket_labels: HashMap<BracketId, LaidText>,
     lw: f64,
 }
 
@@ -396,6 +514,17 @@ pub fn layout_structure(
     view: &View,
     theme: &Theme,
 ) -> Structure {
+    layout_structure_opts(ctx, family, mol, view, theme, false)
+}
+
+pub fn layout_structure_opts(
+    ctx: &pango::Context,
+    family: Option<&str>,
+    mol: &Molecule,
+    view: &View,
+    theme: &Theme,
+    show_terminal_carbons: bool,
+) -> Structure {
     let s = view.scale;
     let font_px = (0.46 * s).max(4.0);
     let mut font = ctx.font_description().unwrap_or_default();
@@ -405,7 +534,9 @@ pub fn layout_structure(
     font.set_absolute_size(font_px * pango::SCALE as f64);
     let labels = mol
         .atoms()
-        .filter_map(|(id, atom)| Some((id, build_label(ctx, &font, mol, id, atom, view, font_px, theme)?)))
+        .filter_map(|(id, atom)| {
+            Some((id, build_label(ctx, &font, mol, id, atom, view, font_px, theme, show_terminal_carbons)?))
+        })
         .collect();
     let mut text_font = font.clone();
     text_font.set_absolute_size((0.40 * s).max(4.0) * pango::SCALE as f64);
@@ -421,7 +552,22 @@ pub fn layout_structure(
             (id, LaidText { layout, origin, size })
         })
         .collect();
-    Structure { labels, texts, lw: (0.045 * s).max(0.5) }
+    let mut br_font = font.clone();
+    br_font.set_absolute_size((0.36 * s).max(4.0) * pango::SCALE as f64);
+    let bracket_labels = mol
+        .brackets()
+        .map(|(id, b)| {
+            let layout = pango::Layout::new(ctx);
+            layout.set_font_description(Some(&br_font));
+            layout.set_text(&b.label);
+            let (_, logical) = layout.pixel_extents();
+            let hi = view.to_screen(b.hi);
+            let size = Vec2::new(logical.width() as f64, logical.height() as f64);
+            let origin = Vec2::new(hi.x + 0.08 * s, hi.y - size.y * 0.55);
+            (id, LaidText { layout, origin, size })
+        })
+        .collect();
+    Structure { labels, texts, bracket_labels, lw: (0.045 * s).max(0.5) }
 }
 
 /// Bonds, atom labels, text annotations and reaction arrows: the structure
@@ -453,13 +599,19 @@ pub fn draw_structure(snapshot: &gtk::Snapshot, mol: &Molecule, st: &Structure, 
     for (_, arrow) in mol.arrows() {
         draw_arrow(snapshot, arrow, view, lw, &theme.fg);
     }
+    for (id, b) in mol.brackets() {
+        draw_bracket_geom(snapshot, view.to_screen(b.lo), view.to_screen(b.hi), view.scale, lw, &theme.fg);
+        if let Some(lbl) = st.bracket_labels.get(&id) {
+            draw_text(snapshot, &lbl.layout, lbl.origin, &theme.fg);
+        }
+    }
     for text in st.texts.values() {
         draw_text(snapshot, &text.layout, text.origin, &theme.fg);
     }
 }
 
 /// Screen-space bounds of the drawn structure, including label text, free text
-/// annotations and reaction arrows.
+/// annotations, brackets and reaction arrows.
 pub fn structure_bounds(mol: &Molecule, st: &Structure, view: &View) -> Option<(Vec2, Vec2)> {
     let mut points: Vec<Vec2> = mol.atoms().map(|(_, a)| view.to_screen(a.pos)).collect();
     for label in st.labels.values() {
@@ -477,6 +629,14 @@ pub fn structure_bounds(mol: &Molecule, st: &Structure, view: &View) -> Option<(
         points.push(Vec2::new(a.x.min(b.x) - pad, a.y.min(b.y) - pad));
         points.push(Vec2::new(a.x.max(b.x) + pad, a.y.max(b.y) + pad));
     }
+    for (id, b) in mol.brackets() {
+        points.push(view.to_screen(b.lo));
+        points.push(view.to_screen(b.hi));
+        if let Some(lbl) = st.bracket_labels.get(&id) {
+            points.push(lbl.origin);
+            points.push(lbl.origin + lbl.size);
+        }
+    }
     let first = *points.first()?;
     Some(points.iter().fold((first, first), |(lo, hi), p| {
         (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y)))
@@ -486,7 +646,7 @@ pub fn structure_bounds(mol: &Molecule, st: &Structure, view: &View) -> Option<(
 pub fn draw(widget: &gtk::Widget, snapshot: &gtk::Snapshot, ed: &Editor, view: &View, theme: &Theme) {
     let mol = ed.molecule();
     let s = view.scale;
-    let structure = layout_structure(&widget.pango_context(), None, mol, view, theme);
+    let structure = layout_structure_opts(&widget.pango_context(), None, mol, view, theme, ed.show_terminal_carbons);
     let lw = structure.lw.clamp(1.0, 8.0);
     let labels = &structure.labels;
 
@@ -533,6 +693,11 @@ pub fn draw(widget: &gtk::Widget, snapshot: &gtk::Snapshot, ed: &Editor, view: &
             }
         }
         snapshot.append_stroke(&arrows.to_path(), &stroke(0.36 * s), &color);
+        for &br in &ed.selection.brackets {
+            if let Some(b) = mol.bracket(br) {
+                draw_bracket_geom(snapshot, view.to_screen(b.lo), view.to_screen(b.hi), s, (0.28 * s).max(8.0), &color);
+            }
+        }
     }
 
     let hover_color = alpha(if ed.preview.valid { &theme.accent } else { &theme.error }, 0.3);
@@ -572,6 +737,11 @@ pub fn draw(widget: &gtk::Widget, snapshot: &gtk::Snapshot, ed: &Editor, view: &
                 path.move_to(p.x as f32, p.y as f32);
                 path.line_to(q.x as f32, q.y as f32);
                 snapshot.append_stroke(&path.to_path(), &stroke(0.36 * s), &hover_color);
+            }
+        }
+        Target::Bracket(br) => {
+            if let Some(b) = mol.bracket(br) {
+                draw_bracket_geom(snapshot, view.to_screen(b.lo), view.to_screen(b.hi), s, (0.28 * s).max(8.0), &hover_color);
             }
         }
         Target::None => {}
@@ -639,6 +809,9 @@ pub fn draw(widget: &gtk::Widget, snapshot: &gtk::Snapshot, ed: &Editor, view: &
     }
     if let Some((from, to, kind)) = preview.arrow {
         draw_arrow_geom(snapshot, view.to_screen(from), view.to_screen(to), kind, s, lw, &alpha(&ghost, 0.8));
+    }
+    if let Some((lo, hi)) = preview.bracket {
+        draw_bracket_geom(snapshot, view.to_screen(lo), view.to_screen(hi), s, lw, &alpha(&ghost, 0.8));
     }
     // Attachment points: where the new geometry connects to existing atoms.
     if !preview.attach.is_empty() {

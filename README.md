@@ -16,12 +16,14 @@ cargo test
 src/
 ├── geom.rs              2D vector math (model units = bond lengths)
 ├── chem/                pure chemistry, no GTK, unit-tested
+│   ├── abbrev.rs        collapsible superatom / abbreviation definitions (Boc, Fmoc, Ph, CO2Et…)
 │   ├── element.rs       full 118-element periodic table data (mass, valence, categories)
-│   ├── isotope.rs       natural-abundance isotopic distribution calculator (MS)
-│   ├── valence.rs       valence rules, implicit hydrogens, error messages
-│   ├── molecule.rs      molecular graph (atoms/R-groups, bonds, text, arrows), spatial index, formula
+│   ├── isotope.rs       unit & high-res (Orbitrap/FT-ICR) isotopic distribution calculator
+│   ├── valence.rs       valence rules, radicals, explicit H, implicit hydrogens, error messages
+│   ├── molecule.rs      molecular graph (atoms/R-groups/superatoms, bonds, text, arrows, brackets), spatial index
 │   ├── naming.rs        systematic (IUPAC) names + known scaffolds/biomolecules
-│   ├── peptide.rs       offline amino-acid and peptide sequence builder & recognizer
+│   ├── peptide.rs       peptide sequence builder, graph recognizer, HPLC (pI/GRAVY) & MS/MS fragments
+│   ├── reaction.rs      reaction arrow partitioning, mass balance, atom economy & yield calculator
 │   ├── perception.rs    smallest rings (SSSR) and Hückel aromaticity
 │   ├── smarts.rs        SMARTS substructure matcher (for the descriptors)
 │   ├── descriptors.rs   logP, molar refractivity, TPSA, donors/acceptors
@@ -121,17 +123,26 @@ selected. **Structure Info** (`Ctrl I`) shows, for the same scope:
   only the SMILES, and only when you press the button.
 - **Formula and mass**: molecular weight, exact (monoisotopic) mass, m/z for
   drawn ions, elemental analysis.
-- **Mass Spectrometry**: monoisotopic ESI+ adducts (`[M+H]⁺`, `[M+Na]⁺`,
-  `[M+K]⁺`), multiply charged ESI+ ions (`[M+2H]²⁺`, `[M+3H]³⁺`, `[M+H+Na]²⁺`)
-  and ESI− ions (`[M−H]⁻`, `[M−2H]²⁻`, `[M−3H]³⁻`) for peptides and supported
-  molecules, plus an interactive **isotopic distribution** stick spectrum and
-  copyable peak list for Neutral M or any applicable ion/adduct.
+- **Mass Spectrometry**: monoisotopic ESI+ adducts (`[M+H]⁺`, `[M+NH₄]⁺`, `[M+Na]⁺`,
+  `[M+K]⁺`), multiply charged ESI+ ions (`[M+2H]²⁺`, `[M+3H]³⁺`, `[M+H+Na]²⁺`, `[M+2Na]²⁺`),
+  and ESI− ions (`[M−H]⁻`, `[M+Cl]⁻`, `[M+HCOO]⁻`, `[M−2H]²⁻`, `[M−3H]³⁻`) for peptides and
+  supported molecules, plus an interactive **isotopic distribution** stick spectrum with a
+  **High-resolution fine structure** (Orbitrap/FT-ICR `¹³C`/`¹⁵N`/`³⁴S` splitting) toggle,
+  full support for heavy-labeled isotopologues (`²H`/D, `¹³C`, `¹⁵N`, `¹⁸O`), and a copyable peak list.
+- **Peptide & MS/MS Fragmentation**: for recognized peptides, isoelectric point (`pI`),
+  net charge at pH 7.4, Kyte–Doolittle **GRAVY** hydropathy, and a theoretical **MS/MS
+  fragment ion table** (`a⁺`, `b⁺`, `b²⁺`, `c⁺`, `y⁺`, `y²⁺`, `z•⁺`, plus `−H₂O` and `−NH₃`
+  neutral losses) with one-click **Copy Fragment Table (TSV)**.
+- **Reaction Stoichiometry**: when a reaction arrow separates reactants and products,
+  displays reactant/product formulas and MWs, elemental balance check (e.g. `Unbalanced (−H₂O)`),
+  **atom economy (%)**, and an interactive **Limiting reagent (mg) → theoretical yield** calculator.
 - **Structure**: SMILES, heavy atoms, bonds, rings, degree of unsaturation,
   net charge.
 - **Stereochemistry**: R/S stereocentres and E/Z double bonds read from the
   drawing with the CIP rules, and how many stereocentres are still undefined.
 - **Physicochemical properties**: logP, topological polar surface area,
-  molar refractivity, aromatic rings, fraction of sp³ carbons.
+  molar refractivity, aromatic rings, fraction of sp³ carbons, plus estimated
+  ionizable group **pKa** values and dominant **protonation state at pH 7.4**.
 - **Drug-likeness**: H-bond donors and acceptors, rotatable bonds, Lipinski's
   rule of five and Veber's rule.
 
@@ -193,12 +204,13 @@ as they look here. On import:
 
 - aromatic (order 1.5) bonds are kekulised; wedges starting at either end are read;
 - abbreviations stored with their structure (`OMe`, `Ph`…) are expanded into atoms;
-- generic/R-group labels (`NodeType="GenericNickname"`), standalone text
-  annotations (`<t>`), and reaction arrows (`<arrow>` and legacy line graphics
-  with forward, equilibrium, retrosynthesis and resonance styles) are read and
-  written cleanly;
-- radicals, isotopes and other non-arrow graphics are not supported yet: they
-  are skipped and listed in a "Details" note.
+- generic/R-group labels (`NodeType="GenericNickname"`), collapsible superatom
+  abbreviations (`NodeType="Nickname"`), isotopes (`Isotope`), radicals
+  (`Radical="Doublet"/"Triplet"`), standalone text annotations (`<t>`), polymer
+  repeat brackets (`GraphicType="Bracket"`), reaction arrows and curved
+  electron-pushing mechanism arrows (`<arrow>`) are read and written cleanly;
+- MOL V2000 (`M  ISO`/`M  RAD`), V3000 (`MASS=`/`RAD=`) and SMILES (`[13C]`, `[2H]`,
+  `[CH3]`) round-trip isotopes and radicals and expand superatoms automatically.
 
 How this was checked: CDXML and CDX output is read back by ChemDraw's own
 open-source CDX/CDXML parser (as bundled in RDKit), and MOL/SDF by RDKit. Each
@@ -275,8 +287,10 @@ exactly where you mean:
 | Change a bond | Click it with a bond tool (single cycles 1→2→3; wedge/hash flip) |
 | Chain | Chain tool: drag; the number of bonds is shown |
 | Ring | Click empty space, an atom (spiro) or a bond (fused); drag to rotate it or pick the side |
-| Change an atom | Hover it and type `c n o s p f h i`, `l` = Cl, `b` = Br, `B` = B, `r` = R-group; or pick any element from the **Periodic Table** popover or label from the **R-Group** popover |
-| Reaction arrows & text | Reaction section of the tool palette: drag to draw Forward, Equilibrium, Retrosynthesis or Resonance arrows; click with the **Text** tool (or double-click text) to add/edit multi-line labels |
+| Change an atom | Hover it and type `c n o s p f h i`, `l` = Cl, `b` = Br, `B` = B, `r` = R-group; or pick any element from the **Periodic Table** popover or collapsible abbreviation (`Boc`, `Fmoc`, `Ph`, `CO2Et`, `CF3`…) / generic label from the **Abbreviations & R-Groups** popover |
+| Isotopes & radicals | Select or hover an atom and choose **Atom Properties → Isotope** (`²H`/D, `¹³C`, `¹⁵N`, `¹⁸O`, `³⁴S`, `³⁷Cl`) or **Radical** (`•`, `:`) |
+| Hydrogens, superatoms & pH 7.4 | **Chemistry** submenu: **Expand Abbreviations**, **Toggle Zwitterion (pH 7.4)**, **Add / Remove Explicit Hydrogens**; **View → Show Terminal Methyls (CH₃)** |
+| Arrows, brackets & text | Reaction section of the tool palette: Forward, Equilibrium, Retrosynthesis, Resonance, Curved 2e⁻ mechanism and 1e⁻ fishhook arrows; **Polymer Bracket** (`[…]ₙ`, drag box, double-click to edit count); **Text** tool for multi-line labels |
 | Charge | Hover and press `+` / `-` |
 | Bond order | Hover a bond and press `1` `2` `3` (on an atom: add a bond) |
 | Delete | Hover or select, then press `Delete` / `Backspace` |
@@ -316,5 +330,7 @@ exactly where you mean:
 - [x] Templates browser (all 20 L-amino acids, sugars, nucleobases, common rings & scaffolds)
 - [x] Clean-up / 2D layout tool for hand-drawn structures (`Ctrl L`)
 - [x] Spatial index for hit-testing very large drawings
-- [ ] Radicals, isotopes and explicit H control
+- [x] Radicals, isotopes and explicit H control (including terminal `CH₃` toggle and CDXML/MOL/SMILES round-trip)
+- [x] Collapsible superatom abbreviations (`Boc`, `Fmoc`, `Ph`, `Ts`, `OTf`, `CO2Et`, `CF3`…), curved mechanism arrows, polymer brackets and reaction stoichiometry / yield calculator
+- [x] High-resolution Orbitrap/FT-ICR isotope fine structure, MS/MS peptide fragmentation (`a/b/c/y/z•`), pI/GRAVY and pH 7.4 zwitterion preview
 - [ ] Flatpak packaging

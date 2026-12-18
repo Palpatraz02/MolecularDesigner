@@ -46,10 +46,16 @@ fn atom_token(mol: &Molecule, a: AtomId, chirality: Option<&str>) -> String {
     let symbol = atom.element.symbol();
     let implied_h = default_valences(atom.element)
         .map(|vals| vals.iter().find(|&&v| v >= used).map_or(0, |&v| v - used));
-    if atom.charge == 0 && implied_h == Some(h) && chirality.is_none() {
+    if atom.charge == 0
+        && atom.isotope.is_none()
+        && atom.radical == 0
+        && implied_h == Some(h)
+        && chirality.is_none()
+    {
         return symbol.to_string();
     }
-    let mut s = format!("[{symbol}{}", chirality.unwrap_or(""));
+    let iso = atom.isotope.map_or_else(String::new, |m| m.to_string());
+    let mut s = format!("[{iso}{symbol}{}", chirality.unwrap_or(""));
     match h {
         0 => {}
         1 => s.push('H'),
@@ -75,7 +81,14 @@ fn bond_symbol(order: BondOrder) -> &'static str {
 }
 
 /// SMILES for all fragments of `mol`, joined with '.'.
+/// Collapsible superatoms are expanded first so the SMILES represents the real structure.
 pub fn write(mol: &Molecule) -> String {
+    let expanded = if mol.has_superatoms() {
+        std::borrow::Cow::Owned(mol.expand_superatoms())
+    } else {
+        std::borrow::Cow::Borrowed(mol)
+    };
+    let mol = expanded.as_ref();
     let st = stereo::perceive(mol);
     mol.fragments().iter().map(|f| write_fragment(mol, f, &st)).collect::<Vec<_>>().join(".")
 }
@@ -276,6 +289,7 @@ enum Slot {
 struct PAtom {
     element: Element,
     charge: i8,
+    isotope: Option<u16>,
     aromatic: bool,
     bracket_h: Option<u8>,
     /// `Some(true)` for `@`, `Some(false)` for `@@`.
@@ -449,14 +463,12 @@ impl SmilesParser<'_> {
         };
         let element = Element::from_symbol(symbol).unwrap();
         self.i += len;
-        Ok(PAtom { element, charge: 0, aromatic, bracket_h: None, chiral: None, order: Vec::new() })
+        Ok(PAtom { element, charge: 0, isotope: None, aromatic, bracket_h: None, chiral: None, order: Vec::new() })
     }
 
     fn bracket_atom(&mut self) -> Result<PAtom, String> {
         self.i += 1; // [
-        if self.number().is_some() {
-            self.note("Isotope labels were dropped");
-        }
+        let isotope = self.number().and_then(|n| u16::try_from(n).ok()).filter(|&n| n > 0);
         let rest = &self.s[self.i..];
         let mut found = None;
         for len in [2, 1] {
@@ -529,7 +541,7 @@ impl SmilesParser<'_> {
         if !(-8..=8).contains(&charge) {
             return self.err("Charge out of range");
         }
-        Ok(PAtom { element, charge: charge as i8, aromatic, bracket_h: Some(bracket_h), chiral, order: Vec::new() })
+        Ok(PAtom { element, charge: charge as i8, isotope, aromatic, bracket_h: Some(bracket_h), chiral, order: Vec::new() })
     }
 }
 
@@ -568,6 +580,7 @@ fn build(mut p: SmilesParser) -> Result<Import, String> {
         .map(|a| {
             let mut atom = Atom::new(a.element, Vec2::ZERO);
             atom.charge = a.charge;
+            atom.isotope = a.isotope;
             mol.add_atom(atom)
         })
         .collect();
@@ -611,11 +624,16 @@ fn build(mut p: SmilesParser) -> Result<Import, String> {
         .collect();
     let index: HashMap<AtomId, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
 
-    // Hydrogen atoms written as [H] become implicit.
+    // Hydrogen atoms written as [H] (without isotope mass number) become implicit.
     let mut extra_h: HashMap<AtomId, u8> = HashMap::new();
     for (i, a) in p.atoms.iter().enumerate() {
         let id = ids[i];
-        if a.element != Element::H || a.charge != 0 || a.bracket_h.unwrap_or(0) != 0 || mol.degree(id) != 1 {
+        if a.element != Element::H
+            || a.charge != 0
+            || a.isotope.is_some()
+            || a.bracket_h.unwrap_or(0) != 0
+            || mol.degree(id) != 1
+        {
             continue;
         }
         let (bond, n) = mol.neighbors(id).next().unwrap();
@@ -662,8 +680,13 @@ fn build(mut p: SmilesParser) -> Result<Import, String> {
             continue; // reported below
         }
         if have > want {
+            let diff = have - want;
+            if diff <= 2 {
+                mol.atom_mut(id).unwrap().radical = diff;
+                continue;
+            }
             return Err(format!(
-                "{} with {want} hydrogen{} is a radical or has an unusual valence, which is not supported",
+                "{} with {want} hydrogen{} has an unsupported valence",
                 a.element.name(),
                 if want == 1 { "" } else { "s" }
             ));
@@ -831,7 +854,19 @@ mod tests {
         assert_eq!(formula("[SiH4]"), "H4Si");
         assert!(read("C1CC").is_err());
         assert!(read("c1cccc1").is_err());
-        assert!(read("[CH3]").is_err());
+        // Methyl radical [CH3] parses as a monoradical and round-trips.
+        let ch3_rad = read("[CH3]").unwrap().molecule;
+        let c0 = ch3_rad.atoms().next().unwrap().0;
+        assert_eq!(ch3_rad.atom(c0).unwrap().radical, 1);
+        assert_eq!(ch3_rad.implicit_h(c0), 3);
+        assert_eq!(write(&ch3_rad), "[CH3]");
+        // Isotopes round-trip cleanly (including 13C and deuterium [2H]).
+        let heavy = read("[13CH3]C(=O)O[2H]").unwrap().molecule;
+        assert!(heavy.atoms().any(|(_, a)| a.element == Element::C && a.isotope == Some(13)));
+        assert!(heavy.atoms().any(|(_, a)| a.element == Element::H && a.isotope == Some(2)));
+        let heavy_smi = write(&heavy);
+        assert!(heavy_smi.contains("[13C"), "{heavy_smi}");
+        assert!(heavy_smi.contains("[2H]"), "{heavy_smi}");
         assert!(read("C(C").is_err());
         assert!(read("hello").is_err());
         assert!(looks_like_smiles("CC(=O)O\nc1ccccc1 benzene"));

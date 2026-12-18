@@ -57,6 +57,9 @@ impl Graph {
         let foldable = |id: AtomId| {
             let a = mol.atom(id).unwrap();
             !a.is_generic()
+                && !a.is_superatom()
+                && a.isotope.is_none()
+                && a.radical == 0
                 && a.element == Element::H
                 && a.charge == 0
                 && mol.degree(id) == 1

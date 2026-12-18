@@ -64,14 +64,21 @@ fn palette_sections() -> Vec<(&'static str, Vec<ToolEntry>)> {
             entry(Tool::Arrow(ArrowKind::Equilibrium), "Equilibrium arrows", Icon::Arrow(ArrowKind::Equilibrium)),
             entry(Tool::Arrow(ArrowKind::Retrosynthesis), "Retrosynthesis arrow", Icon::Arrow(ArrowKind::Retrosynthesis)),
             entry(Tool::Arrow(ArrowKind::Resonance), "Resonance arrow", Icon::Arrow(ArrowKind::Resonance)),
+            entry(Tool::Arrow(ArrowKind::CurvedFull), "Curved mechanism arrow (2e⁻) — drag from source to target", Icon::Arrow(ArrowKind::CurvedFull)),
+            entry(Tool::Arrow(ArrowKind::CurvedFishhook), "Fishhook radical arrow (1e⁻) — drag from source to target", Icon::Arrow(ArrowKind::CurvedFishhook)),
+            entry(Tool::Bracket, "Polymer repeat bracket ([…]ₙ) — drag around repeat unit", Icon::Bracket),
             entry(Tool::Text, "Text label — click to add or edit text", Icon::Text),
         ]),
     ]
 }
 
-fn rgroup_popover(on_pick: impl Fn(String) + 'static) -> gtk::Popover {
+fn groups_popover(
+    on_superatom: impl Fn(String) + 'static,
+    on_rgroup: impl Fn(String) + 'static,
+) -> gtk::Popover {
     let pop = gtk::Popover::builder().has_arrow(true).build();
-    let on_pick: Rc<dyn Fn(String)> = Rc::new(on_pick);
+    let on_superatom: Rc<dyn Fn(String)> = Rc::new(on_superatom);
+    let on_rgroup: Rc<dyn Fn(String)> = Rc::new(on_rgroup);
     let root = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(8)
@@ -80,11 +87,54 @@ fn rgroup_popover(on_pick: impl Fn(String) + 'static) -> gtk::Popover {
         .margin_start(10)
         .margin_end(10)
         .build();
-    let title = gtk::Label::builder().label("R-Group / Generic Label").css_classes(["heading"]).xalign(0.0).build();
+
+    let abbr_title = gtk::Label::builder()
+        .label("Collapsible Abbreviations (Superatoms)")
+        .css_classes(["heading"])
+        .xalign(0.0)
+        .build();
+    let abbr_sub = gtk::Label::builder()
+        .label("Count toward formula, exact mass & SMILES; expandable")
+        .css_classes(["caption", "dim-label"])
+        .xalign(0.0)
+        .build();
+    root.append(&abbr_title);
+    root.append(&abbr_sub);
+
+    let abbr_grid = gtk::Grid::builder().row_spacing(3).column_spacing(3).build();
+    let abbr_presets = [
+        "Boc", "Fmoc", "Cbz", "Ac", "Bz", "Ph",
+        "Bn", "Ts", "Ms", "OTf", "OAc", "NHAc",
+        "CO2Me", "CO2Et", "CF3", "OMe", "OEt", "tBu",
+        "iPr", "TMS", "TBS", "CN", "NO2", "NMe2",
+    ];
+    for (i, label) in abbr_presets.iter().enumerate() {
+        let btn = gtk::Button::builder().label(*label).css_classes(["flat"]).build();
+        if let Some(def) = crate::chem::abbrev::lookup(label) {
+            btn.set_tooltip_text(Some(def.name));
+        }
+        let text = (*label).to_string();
+        btn.connect_clicked(glib::clone!(
+            #[weak]
+            pop,
+            #[strong]
+            on_superatom,
+            move |_| {
+                on_superatom(text.clone());
+                pop.popdown();
+            }
+        ));
+        abbr_grid.attach(&btn, (i % 6) as i32, (i / 6) as i32, 1, 1);
+    }
+    root.append(&abbr_grid);
+
+    root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+    let title = gtk::Label::builder().label("Generic R-Groups").css_classes(["heading"]).xalign(0.0).build();
     root.append(&title);
 
-    let grid = gtk::Grid::builder().row_spacing(4).column_spacing(4).build();
-    let presets = ["R", "R1", "R2", "R3", "R'", "Ar", "X", "Me", "Et", "Ph", "Ac", "Boc"];
+    let grid = gtk::Grid::builder().row_spacing(3).column_spacing(3).build();
+    let presets = ["R", "R1", "R2", "R3", "R'", "Ar", "X", "Het"];
     for (i, label) in presets.iter().enumerate() {
         let btn = gtk::Button::builder().label(*label).css_classes(["flat"]).build();
         let text = (*label).to_string();
@@ -92,9 +142,9 @@ fn rgroup_popover(on_pick: impl Fn(String) + 'static) -> gtk::Popover {
             #[weak]
             pop,
             #[strong]
-            on_pick,
+            on_rgroup,
             move |_| {
-                on_pick(text.clone());
+                on_rgroup(text.clone());
                 pop.popdown();
             }
         ));
@@ -103,7 +153,7 @@ fn rgroup_popover(on_pick: impl Fn(String) + 'static) -> gtk::Popover {
     root.append(&grid);
 
     let custom_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let custom_entry = gtk::Entry::builder().placeholder_text("Custom label…").width_chars(10).hexpand(true).build();
+    let custom_entry = gtk::Entry::builder().placeholder_text("Custom generic label…").width_chars(12).hexpand(true).build();
     let use_btn = gtk::Button::builder().label("Use").css_classes(["suggested-action"]).build();
     let commit = glib::clone!(
         #[weak]
@@ -111,11 +161,11 @@ fn rgroup_popover(on_pick: impl Fn(String) + 'static) -> gtk::Popover {
         #[weak]
         custom_entry,
         #[strong]
-        on_pick,
+        on_rgroup,
         move || {
             let text = custom_entry.text().trim().to_string();
             if !text.is_empty() {
-                on_pick(text);
+                on_rgroup(text);
                 pop.popdown();
             }
         }
@@ -250,37 +300,64 @@ fn build_palette(canvas: &MoleculeCanvas, hint: &gtk::Label) -> gtk::Widget {
                 .css_classes(["flat"])
                 .build();
 
-            let r_pop = rgroup_popover(glib::clone!(
-                #[weak]
-                canvas,
-                #[weak]
-                hint,
-                #[weak]
-                custom_btn,
-                #[weak]
-                custom_btn_label,
-                #[strong]
-                active_custom_tool,
-                move |label| {
-                    let tool = Tool::RGroup(label.clone());
-                    custom_btn_label.set_label(&label);
-                    custom_btn.set_tooltip_text(Some(&format!("R-Group ({label})")));
-                    custom_btn.set_visible(true);
-                    active_custom_tool.replace(Some(tool.clone()));
-                    if custom_btn.is_active() {
-                        hint.set_label(tool.hint());
-                        canvas.set_tool(tool);
-                    } else {
-                        custom_btn.set_active(true);
+            let r_pop = groups_popover(
+                glib::clone!(
+                    #[weak]
+                    canvas,
+                    #[weak]
+                    hint,
+                    #[weak]
+                    custom_btn,
+                    #[weak]
+                    custom_btn_label,
+                    #[strong]
+                    active_custom_tool,
+                    move |name| {
+                        let tool = Tool::Superatom(name.clone());
+                        custom_btn_label.set_label(&name);
+                        custom_btn.set_tooltip_text(Some(&format!("Abbreviation ({name})")));
+                        custom_btn.set_visible(true);
+                        active_custom_tool.replace(Some(tool.clone()));
+                        if custom_btn.is_active() {
+                            hint.set_label(tool.hint());
+                            canvas.set_tool(tool);
+                        } else {
+                            custom_btn.set_active(true);
+                        }
                     }
-                }
-            ));
+                ),
+                glib::clone!(
+                    #[weak]
+                    canvas,
+                    #[weak]
+                    hint,
+                    #[weak]
+                    custom_btn,
+                    #[weak]
+                    custom_btn_label,
+                    #[strong]
+                    active_custom_tool,
+                    move |label| {
+                        let tool = Tool::RGroup(label.clone());
+                        custom_btn_label.set_label(&label);
+                        custom_btn.set_tooltip_text(Some(&format!("R-Group ({label})")));
+                        custom_btn.set_visible(true);
+                        active_custom_tool.replace(Some(tool.clone()));
+                        if custom_btn.is_active() {
+                            hint.set_label(tool.hint());
+                            canvas.set_tool(tool);
+                        } else {
+                            custom_btn.set_active(true);
+                        }
+                    }
+                ),
+            );
             let r_lbl = gtk::Label::new(Some("R"));
             r_lbl.add_css_class("element-label");
             let r_btn = gtk::MenuButton::builder()
                 .child(&r_lbl)
                 .popover(&r_pop)
-                .tooltip_text("R-Group / Generic Label…")
+                .tooltip_text("Abbreviations & R-Groups…")
                 .css_classes(["flat"])
                 .build();
 
@@ -315,6 +392,38 @@ fn transform_menu() -> gio::Menu {
     m
 }
 
+fn atom_properties_menu() -> gio::Menu {
+    let m = gio::Menu::new();
+    let iso = gio::Menu::new();
+    iso.append(Some("Natural Abundance"), Some("win.set-isotope::0"));
+    iso.append(Some("²H (Deuterium, D)"), Some("win.set-isotope::2"));
+    iso.append(Some("¹³C (Carbon-13)"), Some("win.set-isotope::13"));
+    iso.append(Some("¹⁵N (Nitrogen-15)"), Some("win.set-isotope::15"));
+    iso.append(Some("¹⁸O (Oxygen-18)"), Some("win.set-isotope::18"));
+    iso.append(Some("³⁴S (Sulfur-34)"), Some("win.set-isotope::34"));
+    iso.append(Some("³⁷Cl (Chlorine-37)"), Some("win.set-isotope::37"));
+    m.append_section(Some("Isotope"), &iso);
+    let rad = gio::Menu::new();
+    rad.append(Some("No Radical"), Some("win.set-radical::0"));
+    rad.append(Some("Monoradical (•)"), Some("win.set-radical::1"));
+    rad.append(Some("Biradical / Carbene (:)"), Some("win.set-radical::2"));
+    m.append_section(Some("Radical"), &rad);
+    m
+}
+
+fn chemistry_menu() -> gio::Menu {
+    let m = gio::Menu::new();
+    let groups = gio::Menu::new();
+    groups.append(Some("Expand Abbreviations"), Some("win.expand-superatoms"));
+    groups.append(Some("Toggle Zwitterion (pH 7.4)"), Some("win.toggle-zwitterion"));
+    m.append_section(None, &groups);
+    let hyd = gio::Menu::new();
+    hyd.append(Some("Add Explicit Hydrogens"), Some("win.add-explicit-h"));
+    hyd.append(Some("Remove Explicit Hydrogens"), Some("win.remove-explicit-h"));
+    m.append_section(None, &hyd);
+    m
+}
+
 /// The canvas right-click menu.
 fn context_menu() -> gio::Menu {
     let menu = gio::Menu::new();
@@ -328,6 +437,8 @@ fn context_menu() -> gio::Menu {
     menu.append_section(None, &smiles);
     let xform = gio::Menu::new();
     xform.append_submenu(Some("_Transform"), &transform_menu());
+    xform.append_submenu(Some("_Atom Properties"), &atom_properties_menu());
+    xform.append_submenu(Some("_Chemistry"), &chemistry_menu());
     menu.append_section(None, &xform);
     let info = gio::Menu::new();
     info.append(Some("I_nsert Structure…"), Some("win.insert"));
@@ -354,12 +465,15 @@ fn menu() -> gio::Menu {
     edit.append(Some("Prevent Invalid Valences"), Some("win.strict-valence"));
     edit.append(Some("Select All"), Some("win.select-all"));
     edit.append_submenu(Some("Transform"), &transform_menu());
+    edit.append_submenu(Some("Atom Properties"), &atom_properties_menu());
+    edit.append_submenu(Some("Chemistry"), &chemistry_menu());
     edit.append(Some("Insert Structure…"), Some("win.insert"));
     edit.append(Some("Templates…"), Some("win.templates"));
     edit.append(Some("Structure Info…"), Some("win.info"));
     edit.append(Some("Clear Canvas"), Some("win.clear"));
     menu.append_section(None, &edit);
     let view = gio::Menu::new();
+    view.append(Some("Show Terminal Methyls (CH₃)"), Some("win.show-terminal-carbons"));
     view.append(Some("Zoom In"), Some("win.zoom-in"));
     view.append(Some("Zoom Out"), Some("win.zoom-out"));
     view.append(Some("Reset Zoom"), Some("win.zoom-reset"));
@@ -651,6 +765,52 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         }
     ));
     window.add_action(&strict);
+
+    let show_ch3 = gio::SimpleAction::new_stateful("show-terminal-carbons", None, &false.to_variant());
+    show_ch3.connect_change_state(glib::clone!(
+        #[weak]
+        canvas,
+        move |action, value| {
+            if let Some(value) = value {
+                action.set_state(value);
+                let show = value.get::<bool>().unwrap_or(false);
+                canvas.update(|ed| {
+                    ed.show_terminal_carbons = show;
+                    Default::default()
+                });
+            }
+        }
+    ));
+    window.add_action(&show_ch3);
+
+    let set_isotope = gio::SimpleAction::new("set-isotope", Some(glib::VariantTy::STRING));
+    set_isotope.connect_activate(glib::clone!(
+        #[weak]
+        canvas,
+        move |_, param| {
+            let Some(s) = param.and_then(|v| v.get::<String>()) else { return };
+            let mass = s.parse::<u16>().ok().filter(|&n| n > 0);
+            canvas.update(|ed| ed.set_isotope_on_selection(mass));
+        }
+    ));
+    window.add_action(&set_isotope);
+
+    let set_radical = gio::SimpleAction::new("set-radical", Some(glib::VariantTy::STRING));
+    set_radical.connect_activate(glib::clone!(
+        #[weak]
+        canvas,
+        move |_, param| {
+            let Some(s) = param.and_then(|v| v.get::<String>()) else { return };
+            let r = s.parse::<u8>().unwrap_or(0);
+            canvas.update(|ed| ed.set_radical_on_selection(r));
+        }
+    ));
+    window.add_action(&set_radical);
+
+    simple("expand-superatoms", Box::new(|c| c.update(|ed| ed.expand_superatoms())));
+    simple("toggle-zwitterion", Box::new(|c| c.update(|ed| ed.toggle_zwitterion())));
+    simple("add-explicit-h", Box::new(|c| c.update(|ed| ed.add_explicit_h())));
+    simple("remove-explicit-h", Box::new(|c| c.update(|ed| ed.remove_explicit_h())));
 
     // --- Status updates ---------------------------------------------------
     let refresh_status = Rc::new(glib::clone!(

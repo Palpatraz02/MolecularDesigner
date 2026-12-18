@@ -2,7 +2,7 @@
 //! drug-likeness for the selection (or the whole drawing when nothing is
 //! selected). Every value can be copied.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -10,9 +10,9 @@ use gtk::{cairo, glib};
 
 use super::canvas::MoleculeCanvas;
 use super::{image_export, pubchem};
-use crate::chem::isotope::IsotopePattern;
+use crate::chem::isotope::{IsotopePattern, Resolution};
 use crate::chem::properties::Properties;
-use crate::chem::{Molecule, naming, peptide};
+use crate::chem::{Molecule, naming, peptide, reaction};
 use crate::io::smiles;
 
 /// At most this many molecules are listed and looked up one by one.
@@ -77,7 +77,7 @@ pub fn present(window: &adw::ApplicationWindow, canvas: &MoleculeCanvas) {
 
     let dialog = adw::Dialog::builder()
         .title(if selection { "Selection Info" } else { "Structure Info" })
-        .content_width(520)
+        .content_width(580)
         .content_height(780)
         .build();
     let toasts = adw::ToastOverlay::new();
@@ -250,11 +250,90 @@ pub fn present(window: &adw::ApplicationWindow, canvas: &MoleculeCanvas) {
     }
     page.add(&mass);
 
+    // --- Reaction stoichiometry & yield calculator ---------------------------
+    if let Some(rxn) = reaction::analyze(&mol) {
+        let rxn_group = adw::PreferencesGroup::builder()
+            .title("Reaction Stoichiometry")
+            .description("Reactants and products partitioned across the reaction arrow")
+            .build();
+        let fmt_side_markup = |items: &[reaction::ReactionComponent]| {
+            items
+                .iter()
+                .map(|c| match &c.name {
+                    Some(n) => format!("{} ({}, {:.2} g/mol)", glib::markup_escape_text(n), c.formula_markup, c.mw),
+                    None => format!("{} ({:.2} g/mol)", c.formula_markup, c.mw),
+                })
+                .collect::<Vec<_>>()
+                .join("  +  ")
+        };
+        let fmt_side_plain = |items: &[reaction::ReactionComponent]| {
+            items
+                .iter()
+                .map(|c| match &c.name {
+                    Some(n) => format!("{n} ({}, {:.2} g/mol)", c.formula_plain, c.mw),
+                    None => format!("{} ({:.2} g/mol)", c.formula_plain, c.mw),
+                })
+                .collect::<Vec<_>>()
+                .join("  +  ")
+        };
+        rxn_group.add(&rows.copyable("Reactants", &fmt_side_markup(&rxn.reactants), &fmt_side_plain(&rxn.reactants)));
+        rxn_group.add(&rows.copyable("Products", &fmt_side_markup(&rxn.products), &fmt_side_plain(&rxn.products)));
+        let balance_text = rxn.balance_text();
+        rxn_group.add(&rows.note("Mass balance", &balance_text));
+        if let Some(ae) = rxn.atom_economy {
+            rxn_group.add(&rows.copyable("Atom economy", &format!("{ae:.1}%"), &format!("{ae:.1}%")));
+        }
+
+        let fmt_yield = |rxn: &reaction::ReactionSummary, mg: f64| {
+            rxn.stoichiometry(mg)
+                .map(|(mmol, prods)| {
+                    let list = prods
+                        .iter()
+                        .map(|(lbl, pmg)| format!("{lbl}: {pmg:.2} mg"))
+                        .collect::<Vec<_>>()
+                        .join("  ·  ");
+                    format!("{mmol:.3} mmol → {list} (100% yield)")
+                })
+                .unwrap_or_else(|| "Enter a positive mass in mg".to_string())
+        };
+        let limiting_entry = adw::EntryRow::builder()
+            .title("Limiting reagent (mg)")
+            .text("100")
+            .build();
+        let initial_yield = fmt_yield(&rxn, 100.0);
+        let yield_row = adw::ActionRow::builder()
+            .title("Theoretical yield")
+            .subtitle(glib::markup_escape_text(&initial_yield))
+            .subtitle_selectable(true)
+            .build();
+        yield_row.add_css_class("property");
+        let rxn = Rc::new(rxn);
+        limiting_entry.connect_changed(glib::clone!(
+            #[weak]
+            yield_row,
+            #[strong]
+            rxn,
+            move |entry| {
+                let text = entry.text();
+                let msg = text
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|mg| fmt_yield(&rxn, mg))
+                    .unwrap_or_else(|| "Enter a positive mass in mg".to_string());
+                yield_row.set_subtitle(&glib::markup_escape_text(&msg));
+            }
+        ));
+        rxn_group.add(&limiting_entry);
+        rxn_group.add(&yield_row);
+        page.add(&rxn_group);
+    }
+
     // --- Mass spectrometry (adducts, charge states, isotopic distribution) ---
     if !props.formula.has_generic {
         let ms = adw::PreferencesGroup::builder()
             .title("Mass Spectrometry")
-            .description("Monoisotopic ESI ions and simulated natural-abundance isotopic distribution")
+            .description("Monoisotopic ESI ions and simulated isotopic distribution (natural abundance + labeled atoms)")
             .build();
         let pos = props.esi_positive_ions();
         if !pos.is_empty() {
@@ -272,25 +351,34 @@ pub fn present(window: &adw::ApplicationWindow, canvas: &MoleculeCanvas) {
             ms.add(&rows.text("ESI− ions (m/z)", &text));
         }
 
-        let distributions = Rc::new(props.isotope_distributions(0.5));
-        if !distributions.is_empty() {
+        let unit_dists = Rc::new(props.isotope_distributions(0.5, Resolution::Unit));
+        let hr_dists = Rc::new(props.isotope_distributions(0.15, Resolution::HighRes));
+        if !unit_dists.is_empty() {
             // Default to [M+H]+ when available, else Neutral M / drawn ion.
-            let default_idx = distributions.iter().position(|(l, _)| *l == "[M+H]⁺").unwrap_or(0);
-            let labels: Vec<&str> = distributions.iter().map(|(l, _)| *l).collect();
+            let default_idx = unit_dists.iter().position(|(l, _)| *l == "[M+H]⁺").unwrap_or(0);
+            let labels: Vec<&str> = unit_dists.iter().map(|(l, _)| *l).collect();
             let model = gtk::StringList::new(&labels);
             let selector = adw::ComboRow::builder()
                 .title("Isotopic distribution")
-                .subtitle("Simulated peak cluster (rel. intensity ≥ 0.5%)")
+                .subtitle("Simulated peak cluster")
                 .model(&model)
                 .selected(default_idx as u32)
                 .build();
             ms.add(&selector);
 
+            let high_res_switch = adw::SwitchRow::builder()
+                .title("High-resolution fine structure")
+                .subtitle("Resolve Orbitrap / FT-ICR sub-peaks (¹³C vs ¹⁵N vs ³⁴S)")
+                .active(false)
+                .build();
+            ms.add(&high_res_switch);
+
             let active_pattern: Rc<RefCell<IsotopePattern>> =
-                Rc::new(RefCell::new(distributions[default_idx].1.clone()));
+                Rc::new(RefCell::new(unit_dists[default_idx].1.clone()));
+            let is_high_res = Rc::new(Cell::new(false));
             let theme = canvas.theme();
             let chart = gtk::DrawingArea::builder()
-                .content_height(132)
+                .content_height(136)
                 .hexpand(true)
                 .margin_top(6)
                 .margin_bottom(4)
@@ -299,14 +387,22 @@ pub fn present(window: &adw::ApplicationWindow, canvas: &MoleculeCanvas) {
                 .build();
             chart.set_draw_func({
                 let active_pattern = active_pattern.clone();
+                let is_high_res = is_high_res.clone();
                 move |_, cr, width, height| {
-                    draw_isotope_spectrum(cr, width as f64, height as f64, &active_pattern.borrow(), &theme);
+                    draw_isotope_spectrum(
+                        cr,
+                        width as f64,
+                        height as f64,
+                        &active_pattern.borrow(),
+                        is_high_res.get(),
+                        &theme,
+                    );
                 }
             });
             let chart_row = adw::PreferencesRow::builder().activatable(false).focusable(false).child(&chart).build();
             ms.add(&chart_row);
 
-            let initial_peaks = distributions[default_idx].1.summary(8);
+            let initial_peaks = unit_dists[default_idx].1.summary(10);
             let peaks_text = Rc::new(RefCell::new(initial_peaks.clone()));
             let peaks_row = adw::ActionRow::builder()
                 .title("Isotope peaks (m/z, rel. %)")
@@ -331,31 +427,152 @@ pub fn present(window: &adw::ApplicationWindow, canvas: &MoleculeCanvas) {
             peaks_row.add_suffix(&copy_peaks);
             ms.add(&peaks_row);
 
-            selector.connect_selected_notify(glib::clone!(
+            let refresh_ms = Rc::new(glib::clone!(
+                #[weak]
+                selector,
+                #[weak]
+                high_res_switch,
                 #[weak]
                 chart,
                 #[weak]
                 peaks_row,
                 #[strong]
-                distributions,
+                unit_dists,
+                #[strong]
+                hr_dists,
                 #[strong]
                 active_pattern,
                 #[strong]
+                is_high_res,
+                #[strong]
                 peaks_text,
-                move |combo| {
-                    let idx = combo.selected() as usize;
-                    if let Some((_, pat)) = distributions.get(idx) {
+                move || {
+                    let idx = selector.selected() as usize;
+                    let hr = high_res_switch.is_active();
+                    is_high_res.set(hr);
+                    let list = if hr { &hr_dists } else { &unit_dists };
+                    if let Some((_, pat)) = list.get(idx) {
                         *active_pattern.borrow_mut() = pat.clone();
-                        let summary = pat.summary(8);
+                        let summary = pat.summary(if hr { 12 } else { 10 });
                         peaks_row.set_subtitle(&glib::markup_escape_text(&summary));
                         *peaks_text.borrow_mut() = summary;
                         chart.queue_draw();
                     }
                 }
             ));
+            selector.connect_selected_notify({
+                let refresh_ms = refresh_ms.clone();
+                move |_| refresh_ms()
+            });
+            high_res_switch.connect_active_notify(move |_| refresh_ms());
         }
 
         page.add(&ms);
+    }
+
+    // --- Peptide HPLC properties & MS/MS fragmentation ----------------------
+    if let Some(pep) = single_pep {
+        let pep_group = adw::PreferencesGroup::builder()
+            .title("Peptide and HPLC Properties")
+            .description("Isoelectric point (pI), net charge at pH 7.4 and Kyte–Doolittle GRAVY hydropathy")
+            .build();
+        let pi = pep.isoelectric_point();
+        pep_group.add(&rows.copyable("Isoelectric point (pI)", &format!("{pi:.2}"), &format!("{pi:.2}")));
+        let q74 = pep.net_charge_at_ph(7.4);
+        pep_group.add(&rows.copyable("Net charge at pH 7.4", &format!("{q74:+.2}"), &format!("{q74:+.2}")));
+        let gravy = pep.gravy();
+        let hydro = if gravy > 0.2 {
+            "hydrophobic"
+        } else if gravy < -0.2 {
+            "hydrophilic"
+        } else {
+            "amphipathic / neutral"
+        };
+        pep_group.add(&rows.copyable(
+            "GRAVY hydropathy",
+            &format!("{gravy:+.2} ({hydro})"),
+            &format!("{gravy:+.2}"),
+        ));
+        page.add(&pep_group);
+
+        if pep.residues.len() >= 2 {
+            let msms = adw::PreferencesGroup::builder()
+                .title("MS/MS Peptide Fragmentation (a / b / c / y / z•)")
+                .description("Monoisotopic CID/HCD (a, b, y, −H₂O, −NH₃) and ETD (c, z•) fragment m/z values")
+                .build();
+            let frag_rows = pep.fragment_ions();
+            let grid = gtk::Grid::builder()
+                .column_spacing(10)
+                .row_spacing(4)
+                .margin_top(8)
+                .margin_bottom(8)
+                .margin_start(10)
+                .margin_end(10)
+                .build();
+            let headers = ["Site", "b/y", "b⁺", "b²⁺", "y⁺", "y²⁺", "a⁺", "c⁺", "z•⁺", "b−H₂O", "y−H₂O", "b−NH₃", "y−NH₃"];
+            for (col, h) in headers.iter().enumerate() {
+                let lbl = gtk::Label::builder()
+                    .label(*h)
+                    .xalign(if col <= 1 { 0.0 } else { 1.0 })
+                    .css_classes(["caption-heading", "dim-label"])
+                    .build();
+                grid.attach(&lbl, col as i32, 0, 1, 1);
+            }
+            let fmt_opt = |v: Option<f64>| v.map_or_else(|| "—".to_string(), |x| format!("{x:.4}"));
+            for (r, row) in frag_rows.iter().enumerate() {
+                let y = (r + 1) as i32;
+                let vals = [
+                    format!("{}|{}", row.residue_n, row.residue_c),
+                    format!("b{}/y{}", row.index, row.y_index),
+                    format!("{:.4}", row.b1),
+                    format!("{:.4}", row.b2),
+                    format!("{:.4}", row.y1),
+                    format!("{:.4}", row.y2),
+                    format!("{:.4}", row.a1),
+                    format!("{:.4}", row.c1),
+                    format!("{:.4}", row.z1),
+                    fmt_opt(row.b1_h2o),
+                    fmt_opt(row.y1_h2o),
+                    fmt_opt(row.b1_nh3),
+                    fmt_opt(row.y1_nh3),
+                ];
+                for (col, val) in vals.iter().enumerate() {
+                    let lbl = gtk::Label::builder()
+                        .label(val)
+                        .xalign(if col <= 1 { 0.0 } else { 1.0 })
+                        .selectable(true)
+                        .css_classes(if col <= 1 { vec!["caption"] } else { vec!["caption", "numeric"] })
+                        .build();
+                    grid.attach(&lbl, col as i32, y, 1, 1);
+                }
+            }
+            let table_h = ((frag_rows.len() as i32 + 1) * 24 + 28).min(240);
+            let scroller = gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Automatic)
+                .vscrollbar_policy(gtk::PolicyType::Automatic)
+                .min_content_height(table_h)
+                .max_content_height(240)
+                .propagate_natural_height(true)
+                .child(&grid)
+                .build();
+            let table_row = adw::PreferencesRow::builder().activatable(false).focusable(false).child(&scroller).build();
+            msms.add(&table_row);
+
+            let copy_tsv = adw::ButtonRow::builder()
+                .title("Copy Fragment Table (TSV)")
+                .start_icon_name("edit-copy-symbolic")
+                .build();
+            let tsv = pep.fragment_table_tsv();
+            copy_tsv.connect_activated({
+                let toasts = toasts.clone();
+                move |b| {
+                    b.clipboard().set_text(&tsv);
+                    toasts.add_toast(adw::Toast::builder().title("Copied MS/MS fragment table").timeout(2).build());
+                }
+            });
+            msms.add(&copy_tsv);
+            page.add(&msms);
+        }
     }
 
     // --- Structure ----------------------------------------------------------------
@@ -427,6 +644,12 @@ pub fn present(window: &adw::ApplicationWindow, canvas: &MoleculeCanvas) {
     ));
     phys.add(&rows.value("Aromatic rings", &d.aromatic_rings.to_string()));
     phys.add(&rows.value("Fraction of sp³ carbons", &format!("{:.2}", d.fraction_csp3)));
+    if let Some(pka) = &props.pka {
+        phys.add(&rows.text("Protonation state (pH 7.4)", &pka.state_label));
+        if !pka.groups.is_empty() {
+            phys.add(&rows.text("Ionizable groups (est. pKa)", &pka.groups.join("  ·  ")));
+        }
+    }
     page.add(&phys);
 
     // --- Drug-likeness (per molecule) -----------------------------------------------------
@@ -502,6 +725,7 @@ fn draw_isotope_spectrum(
     w: f64,
     h: f64,
     pattern: &IsotopePattern,
+    high_res: bool,
     theme: &super::render::Theme,
 ) {
     if pattern.peaks.is_empty() || w < 60.0 || h < 40.0 {
@@ -556,7 +780,7 @@ fn draw_isotope_spectrum(
 
     // Draw stick bars.
     cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_line_width(2.6);
+    cr.set_line_width(if high_res { 1.6 } else { 2.6 });
     for p in &pattern.peaks {
         let x = to_x(p.mz);
         let y = bottom - (p.relative / 100.0) * plot_h;
@@ -603,7 +827,7 @@ fn draw_isotope_spectrum(
         }
 
         // Exact m/z below baseline
-        let mz_lbl = format!("{:.2}", p.mz);
+        let mz_lbl = if high_res { format!("{:.4}", p.mz) } else { format!("{:.2}", p.mz) };
         if let Ok(ext) = cr.text_extents(&mz_lbl) {
             let x0 = (x - ext.width() / 2.0).clamp(left, right - ext.width() - 22.0);
             let x1 = x0 + ext.width();

@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_6, PI};
 
 use crate::chem::molecule::text_approx_size;
-use crate::chem::{ArrowId, ArrowKind, AtomId, BondId, BondOrder, BondStereo, Element, Molecule, TextId};
+use crate::chem::{ArrowId, ArrowKind, AtomId, BondId, BondOrder, BondStereo, BracketId, Element, Molecule, TextId};
 use crate::geom::{Vec2, snap_angle};
 pub use document::Document;
 pub use ops::{Anchor, BondKind, MERGE_RADIUS, Op};
@@ -42,8 +42,10 @@ pub enum Tool {
     Ring { size: u8, aromatic: bool },
     Element(Element),
     RGroup(String),
+    Superatom(String),
     Charge(i8),
     Arrow(ArrowKind),
+    Bracket,
     Text,
 }
 
@@ -51,21 +53,24 @@ impl Tool {
     pub fn hint(&self) -> &'static str {
         match self {
             Tool::Select => "Drag a box to select · drag top handle to rotate (Shift = 15°) · double-click selects a structure",
-            Tool::Erase => "Click an atom, bond, arrow or text label to delete it",
+            Tool::Erase => "Click an atom, bond, arrow, bracket or text label to delete it",
             Tool::Bond(_) => "Click to add a bond · drag to aim it · click a bond to change it",
             Tool::Chain => "Drag to draw a zigzag chain",
             Tool::Ring { .. } => "Click empty space, an atom or a bond to place a ring · drag to rotate it",
             Tool::Element(_) => "Click an atom to change its element, or empty space to add one",
             Tool::RGroup(_) => "Click an atom to set an R-group label, or empty space to add one",
+            Tool::Superatom(_) => "Click an atom to attach a collapsible abbreviation, or empty space to place one",
             Tool::Charge(_) => "Click an atom to change its charge",
+            Tool::Arrow(k) if k.is_curved() => "Drag from electron source to target for a curved mechanism arrow",
             Tool::Arrow(_) => "Drag to draw a reaction arrow · click an existing arrow to cycle its style",
+            Tool::Bracket => "Drag a box around a repeat unit for polymer brackets · double-click to edit repeat count",
             Tool::Text => "Click anywhere to add a text label, or click existing text to edit it",
         }
     }
 
     /// Tools that attach new things to existing atoms show anchors.
     fn shows_anchors(&self) -> bool {
-        !matches!(self, Tool::Select | Tool::Erase | Tool::Arrow(_) | Tool::Text)
+        !matches!(self, Tool::Select | Tool::Erase | Tool::Arrow(_) | Tool::Bracket | Tool::Text)
     }
 }
 
@@ -77,6 +82,7 @@ pub enum Target {
     Bond(BondId),
     Text(TextId),
     Arrow(ArrowId),
+    Bracket(BracketId),
 }
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -85,11 +91,16 @@ pub struct Selection {
     pub bonds: BTreeSet<BondId>,
     pub texts: BTreeSet<TextId>,
     pub arrows: BTreeSet<ArrowId>,
+    pub brackets: BTreeSet<BracketId>,
 }
 
 impl Selection {
     pub fn is_empty(&self) -> bool {
-        self.atoms.is_empty() && self.bonds.is_empty() && self.texts.is_empty() && self.arrows.is_empty()
+        self.atoms.is_empty()
+            && self.bonds.is_empty()
+            && self.texts.is_empty()
+            && self.arrows.is_empty()
+            && self.brackets.is_empty()
     }
 
     pub fn clear(&mut self) {
@@ -97,6 +108,7 @@ impl Selection {
         self.bonds.clear();
         self.texts.clear();
         self.arrows.clear();
+        self.brackets.clear();
     }
 
     pub fn contains(&self, t: Target) -> bool {
@@ -105,6 +117,7 @@ impl Selection {
             Target::Bond(b) => self.bonds.contains(&b),
             Target::Text(t) => self.texts.contains(&t),
             Target::Arrow(a) => self.arrows.contains(&a),
+            Target::Bracket(b) => self.brackets.contains(&b),
             Target::None => false,
         }
     }
@@ -122,6 +135,9 @@ impl Selection {
             }
             Target::Arrow(a) if !self.arrows.remove(&a) => {
                 self.arrows.insert(a);
+            }
+            Target::Bracket(b) if !self.brackets.remove(&b) => {
+                self.brackets.insert(b);
             }
             _ => {}
         }
@@ -152,6 +168,8 @@ pub struct Preview {
     pub bonds: Vec<(Vec2, Vec2)>,
     /// Ghost reaction arrow while dragging with the arrow tool.
     pub arrow: Option<(Vec2, Vec2, ArrowKind)>,
+    /// Ghost polymer repeat bracket while dragging with the bracket tool.
+    pub bracket: Option<(Vec2, Vec2)>,
     /// Draw the ghost lightly (a suggestion while hovering, not a drag).
     pub faint: bool,
     /// Atoms near the pointer that can be attached to, with a 0–1 strength
@@ -180,6 +198,7 @@ pub struct Preview {
 pub enum TextRequest {
     New(Vec2),
     Edit(TextId),
+    EditBracket(BracketId),
 }
 
 /// Result of an input event, for the UI.
@@ -211,6 +230,7 @@ struct TransformTargets {
     atoms: Vec<AtomId>,
     texts: Vec<TextId>,
     arrows: Vec<ArrowId>,
+    brackets: Vec<BracketId>,
     pivot: Vec2,
 }
 
@@ -224,6 +244,8 @@ enum Gesture {
     Ring { target: Target, origin: Vec2 },
     /// Arrow tool: dragging out a reaction arrow.
     Arrow { origin: Vec2, moved: bool },
+    /// Bracket tool: dragging out a polymer repeat bracket box.
+    Bracket { origin: Vec2, moved: bool },
     /// A click-only tool was pressed; the pending op is applied on release.
     Click,
     /// Select tool: moving the selection, snapping atoms onto other atoms.
@@ -232,6 +254,7 @@ enum Gesture {
         original: Vec<(AtomId, Vec2)>,
         original_texts: Vec<(TextId, Vec2)>,
         original_arrows: Vec<(ArrowId, Vec2, Vec2)>,
+        original_brackets: Vec<(BracketId, Vec2, Vec2)>,
         merges: Vec<(AtomId, AtomId)>,
         moved: bool,
     },
@@ -272,6 +295,8 @@ pub struct Editor {
     pub pick_radius: f64,
     /// Magnetic snapping radius in model units (set by the view).
     pub snap_radius: f64,
+    /// When true, show terminal methyl (`CH₃`) labels on degree-1 neutral carbons.
+    pub show_terminal_carbons: bool,
     pending: Option<Op>,
     gesture: Gesture,
     pointer: Vec2,
@@ -288,6 +313,7 @@ impl Default for Editor {
             preview: Preview { valid: true, ..Default::default() },
             pick_radius: 0.3,
             snap_radius: 0.45,
+            show_terminal_carbons: false,
             pending: None,
             gesture: Gesture::Idle,
             pointer: Vec2::ZERO,
@@ -371,6 +397,12 @@ impl Editor {
                 expand(arrow.to);
             }
         }
+        for &br in &self.selection.brackets {
+            if let Some(b) = m.bracket(br) {
+                expand(b.lo);
+                expand(b.hi);
+            }
+        }
         if lo.x.is_finite() { Some((lo, hi)) } else { None }
     }
 
@@ -430,6 +462,8 @@ impl Editor {
             Target::Text(t)
         } else if let Some(ar) = m.arrow_near(p, self.pick_radius) {
             Target::Arrow(ar)
+        } else if let Some(br) = m.bracket_near(p, self.pick_radius) {
+            Target::Bracket(br)
         } else {
             Target::None
         }
@@ -486,7 +520,7 @@ impl Editor {
         let n = size as usize;
         let mut anchors = vec![None; n];
         let vertices = match target {
-            Target::None | Target::Text(_) | Target::Arrow(_) => {
+            Target::None | Target::Text(_) | Target::Arrow(_) | Target::Bracket(_) => {
                 let mut v = match aim {
                     None => placement::ring_free(origin, n),
                     Some(p) => {
@@ -542,13 +576,26 @@ impl Editor {
             (Tool::Element(element), Target::None) => Some(Op::AddAtom { pos: p, element: *element }),
             (Tool::RGroup(label), Target::Atom(atom)) => Some(Op::SetRGroup { atom, label: label.clone() }),
             (Tool::RGroup(label), Target::None) => Some(Op::AddRGroup { pos: p, label: label.clone() }),
+            (Tool::Superatom(name), Target::Atom(atom)) => Some(Op::SetSuperatom { atom, name: name.clone() }),
+            (Tool::Superatom(name), Target::None) => Some(Op::AddSuperatom { pos: p, name: name.clone() }),
             (Tool::Charge(delta), Target::Atom(atom)) => Some(Op::AdjustCharge { atom, delta: *delta }),
             (Tool::Arrow(kind), Target::Arrow(id)) => Some(Op::SetArrowKind { id, kind: *kind }),
             (Tool::Arrow(kind), _) => Some(Op::AddArrow { from: p, to: p + Vec2::new(2.0, 0.0), kind: *kind }),
-            (Tool::Erase, Target::Atom(a)) => Some(Op::Delete { atoms: vec![a], bonds: vec![], texts: vec![], arrows: vec![] }),
-            (Tool::Erase, Target::Bond(b)) => Some(Op::Delete { atoms: vec![], bonds: vec![b], texts: vec![], arrows: vec![] }),
-            (Tool::Erase, Target::Text(t)) => Some(Op::Delete { atoms: vec![], bonds: vec![], texts: vec![t], arrows: vec![] }),
-            (Tool::Erase, Target::Arrow(ar)) => Some(Op::Delete { atoms: vec![], bonds: vec![], texts: vec![], arrows: vec![ar] }),
+            (Tool::Erase, Target::Atom(a)) => {
+                Some(Op::Delete { atoms: vec![a], bonds: vec![], texts: vec![], arrows: vec![], brackets: vec![] })
+            }
+            (Tool::Erase, Target::Bond(b)) => {
+                Some(Op::Delete { atoms: vec![], bonds: vec![b], texts: vec![], arrows: vec![], brackets: vec![] })
+            }
+            (Tool::Erase, Target::Text(t)) => {
+                Some(Op::Delete { atoms: vec![], bonds: vec![], texts: vec![t], arrows: vec![], brackets: vec![] })
+            }
+            (Tool::Erase, Target::Arrow(ar)) => {
+                Some(Op::Delete { atoms: vec![], bonds: vec![], texts: vec![], arrows: vec![ar], brackets: vec![] })
+            }
+            (Tool::Erase, Target::Bracket(br)) => {
+                Some(Op::Delete { atoms: vec![], bonds: vec![], texts: vec![], arrows: vec![], brackets: vec![br] })
+            }
             _ => None,
         }
     }
@@ -590,7 +637,9 @@ impl Editor {
             }
             preview.warning = check.warning;
             let (show_ghost, faint) = match self.gesture {
-                Gesture::Bond { moved, .. } | Gesture::Arrow { moved, .. } => (moved, false),
+                Gesture::Bond { moved, .. } | Gesture::Arrow { moved, .. } | Gesture::Bracket { moved, .. } => {
+                    (moved, false)
+                }
                 Gesture::Chain { .. } | Gesture::Ring { .. } => (true, false),
                 Gesture::Move { .. } | Gesture::Rotate { .. } => (false, false),
                 // While hovering: show where a click would put a ring, or a
@@ -611,6 +660,9 @@ impl Editor {
                     }
                     Op::AddArrow { from, to, kind } => {
                         preview.arrow = Some((*from, *to, *kind));
+                    }
+                    Op::AddBracket { lo, hi, .. } => {
+                        preview.bracket = Some((*lo, *hi));
                     }
                     Op::Chain { from, points } => {
                         let mut prev = self.anchor_pos(*from);
@@ -753,6 +805,9 @@ impl Editor {
                 } else if press.double_click && let Target::Text(t) = target {
                     edit_text = Some(TextRequest::Edit(t));
                     Gesture::Idle
+                } else if press.double_click && let Target::Bracket(br) = target {
+                    edit_text = Some(TextRequest::EditBracket(br));
+                    Gesture::Idle
                 } else {
                     if press.double_click {
                         self.select_fragment(target);
@@ -776,7 +831,21 @@ impl Editor {
                         .iter()
                         .filter_map(|&ar| m.arrow(ar).map(|a| (ar, a.from, a.to)))
                         .collect();
-                    Gesture::Move { start: p, original, original_texts, original_arrows, merges: Vec::new(), moved: false }
+                    let original_brackets = self
+                        .selection
+                        .brackets
+                        .iter()
+                        .filter_map(|&br| m.bracket(br).map(|b| (br, b.lo, b.hi)))
+                        .collect();
+                    Gesture::Move {
+                        start: p,
+                        original,
+                        original_texts,
+                        original_arrows,
+                        original_brackets,
+                        merges: Vec::new(),
+                        moved: false,
+                    }
                 }
             }
             Tool::Bond(_) | Tool::Chain => match target {
@@ -789,9 +858,17 @@ impl Editor {
                 Target::Arrow(_) => Gesture::Click,
                 _ => Gesture::Arrow { origin: p, moved: false },
             },
+            Tool::Bracket => match target {
+                Target::Bracket(br) if press.double_click => {
+                    edit_text = Some(TextRequest::EditBracket(br));
+                    Gesture::Idle
+                }
+                _ => Gesture::Bracket { origin: p, moved: false },
+            },
             Tool::Text => {
                 edit_text = Some(match target {
                     Target::Text(t) => TextRequest::Edit(t),
+                    Target::Bracket(br) => TextRequest::EditBracket(br),
                     _ => TextRequest::New(p),
                 });
                 Gesture::Idle
@@ -823,6 +900,11 @@ impl Editor {
             Target::Arrow(ar) => {
                 self.selection.clear();
                 self.selection.arrows.insert(ar);
+                return;
+            }
+            Target::Bracket(br) => {
+                self.selection.clear();
+                self.selection.brackets.insert(br);
                 return;
             }
             Target::None => return,
@@ -903,11 +985,24 @@ impl Editor {
                     let Tool::Arrow(kind) = self.tool else { unreachable!() };
                     let delta = p - *origin;
                     let len = delta.len().max(0.5);
-                    let to = *origin + Vec2::from_angle(snap_angle(delta, AIM_STEP)) * len;
+                    let to = if kind.is_curved() {
+                        // Curved mechanism arrows aim freely to the target atom/bond.
+                        p
+                    } else {
+                        *origin + Vec2::from_angle(snap_angle(delta, AIM_STEP)) * len
+                    };
                     self.pending = Some(Op::AddArrow { from: *origin, to, kind });
                 }
             }
-            Gesture::Move { start, original, original_texts, original_arrows, merges, moved } => {
+            Gesture::Bracket { origin, moved } => {
+                if !*moved && p.dist(*origin) > DRAG_THRESHOLD {
+                    *moved = true;
+                }
+                if *moved {
+                    self.pending = Some(Op::AddBracket { lo: *origin, hi: p, label: "n".to_string() });
+                }
+            }
+            Gesture::Move { start, original, original_texts, original_arrows, original_brackets, merges, moved } => {
                 let raw = p - *start;
                 if !*moved && raw.len() > 1e-9 {
                     *moved = true;
@@ -936,6 +1031,12 @@ impl Editor {
                         if let Some(arrow) = mol.arrow_mut(ar) {
                             arrow.from = of + delta;
                             arrow.to = ot + delta;
+                        }
+                    }
+                    for &(br, olo, ohi) in original_brackets.iter() {
+                        if let Some(b) = mol.bracket_mut(br) {
+                            b.lo = olo + delta;
+                            b.hi = ohi + delta;
                         }
                     }
                     self.pending = (!merges.is_empty()).then(|| Op::MergeAtoms { pairs: merges.clone() });
@@ -1024,12 +1125,15 @@ impl Editor {
         self.pointer = p;
         let gesture = std::mem::replace(&mut self.gesture, Gesture::Idle);
         let feedback = match gesture {
-            Gesture::Bond { .. } | Gesture::Chain { .. } | Gesture::Ring { .. } | Gesture::Arrow { .. } | Gesture::Click => {
-                match self.pending.take() {
-                    Some(op) => self.commit(&op),
-                    None => Feedback::default(),
-                }
-            }
+            Gesture::Bond { .. }
+            | Gesture::Chain { .. }
+            | Gesture::Ring { .. }
+            | Gesture::Arrow { .. }
+            | Gesture::Bracket { .. }
+            | Gesture::Click => match self.pending.take() {
+                Some(op) => self.commit(&op),
+                None => Feedback::default(),
+            },
             Gesture::Rubber { origin, additive } => {
                 if !additive {
                     self.selection.clear();
@@ -1047,6 +1151,9 @@ impl Editor {
                 self.selection.texts.extend(m.texts().filter(|(_, t)| inside(t.pos)).map(|(id, _)| id));
                 self.selection.arrows.extend(
                     m.arrows().filter(|(_, a)| inside(a.from) && inside(a.to)).map(|(id, _)| id),
+                );
+                self.selection.brackets.extend(
+                    m.brackets().filter(|(_, b)| inside(b.lo) && inside(b.hi)).map(|(id, _)| id),
                 );
                 Feedback::default()
             }
@@ -1080,6 +1187,7 @@ impl Editor {
         let op = match req {
             TextRequest::New(pos) => Op::AddText { pos, text },
             TextRequest::Edit(id) => Op::SetText { id, text },
+            TextRequest::EditBracket(id) => Op::SetBracketLabel { id, label: text },
         };
         let feedback = self.commit(&op);
         self.refresh_hover(self.pointer);
@@ -1121,11 +1229,23 @@ impl Editor {
                 bonds: self.selection.bonds.iter().copied().collect(),
                 texts: self.selection.texts.iter().copied().collect(),
                 arrows: self.selection.arrows.iter().copied().collect(),
+                brackets: self.selection.brackets.iter().copied().collect(),
             }),
-            (KeyCommand::Delete, Target::Atom(a)) => Some(Op::Delete { atoms: vec![a], bonds: vec![], texts: vec![], arrows: vec![] }),
-            (KeyCommand::Delete, Target::Bond(b)) => Some(Op::Delete { atoms: vec![], bonds: vec![b], texts: vec![], arrows: vec![] }),
-            (KeyCommand::Delete, Target::Text(t)) => Some(Op::Delete { atoms: vec![], bonds: vec![], texts: vec![t], arrows: vec![] }),
-            (KeyCommand::Delete, Target::Arrow(ar)) => Some(Op::Delete { atoms: vec![], bonds: vec![], texts: vec![], arrows: vec![ar] }),
+            (KeyCommand::Delete, Target::Atom(a)) => {
+                Some(Op::Delete { atoms: vec![a], bonds: vec![], texts: vec![], arrows: vec![], brackets: vec![] })
+            }
+            (KeyCommand::Delete, Target::Bond(b)) => {
+                Some(Op::Delete { atoms: vec![], bonds: vec![b], texts: vec![], arrows: vec![], brackets: vec![] })
+            }
+            (KeyCommand::Delete, Target::Text(t)) => {
+                Some(Op::Delete { atoms: vec![], bonds: vec![], texts: vec![t], arrows: vec![], brackets: vec![] })
+            }
+            (KeyCommand::Delete, Target::Arrow(ar)) => {
+                Some(Op::Delete { atoms: vec![], bonds: vec![], texts: vec![], arrows: vec![ar], brackets: vec![] })
+            }
+            (KeyCommand::Delete, Target::Bracket(br)) => {
+                Some(Op::Delete { atoms: vec![], bonds: vec![], texts: vec![], arrows: vec![], brackets: vec![br] })
+            }
             (KeyCommand::Rotate(radians), _) => {
                 return self.rotate_selection(radians);
             }
@@ -1174,6 +1294,11 @@ impl Editor {
                 out.add_arrow(arrow.clone());
             }
         }
+        for &br in &self.selection.brackets {
+            if let Some(b) = m.bracket(br) {
+                out.add_bracket(b.clone());
+            }
+        }
         Some(out)
     }
 
@@ -1187,10 +1312,84 @@ impl Editor {
             bonds: self.selection.bonds.iter().copied().collect(),
             texts: self.selection.texts.iter().copied().collect(),
             arrows: self.selection.arrows.iter().copied().collect(),
+            brackets: self.selection.brackets.iter().copied().collect(),
         };
         let feedback = self.commit(&op);
         self.refresh_hover(self.pointer);
         feedback
+    }
+
+    /// Target atoms for atom-level commands: selected atoms, or hovered atom,
+    /// or all atoms when `fallback_all` is true.
+    fn target_atoms(&self, fallback_all: bool) -> Vec<AtomId> {
+        let moving = self.moving_atoms();
+        if !moving.is_empty() {
+            return moving.into_iter().collect();
+        }
+        if let Target::Atom(a) = self.hover {
+            return vec![a];
+        }
+        if fallback_all {
+            self.molecule().atoms().map(|(id, _)| id).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn set_isotope_on_selection(&mut self, isotope: Option<u16>) -> Feedback {
+        let atoms = self.target_atoms(false);
+        if atoms.is_empty() {
+            return Feedback {
+                changed: false,
+                message: Some("Select or hover an atom first to set an isotope".to_string()),
+                edit_text: None,
+            };
+        }
+        let fb = self.commit(&Op::SetIsotope { atoms, isotope });
+        self.refresh_hover(self.pointer);
+        fb
+    }
+
+    pub fn set_radical_on_selection(&mut self, radical: u8) -> Feedback {
+        let atoms = self.target_atoms(false);
+        if atoms.is_empty() {
+            return Feedback {
+                changed: false,
+                message: Some("Select or hover an atom first to set a radical".to_string()),
+                edit_text: None,
+            };
+        }
+        let fb = self.commit(&Op::SetRadical { atoms, radical });
+        self.refresh_hover(self.pointer);
+        fb
+    }
+
+    pub fn expand_superatoms(&mut self) -> Feedback {
+        let atoms = self.moving_atoms().into_iter().collect();
+        let fb = self.commit(&Op::ExpandSuperatoms { atoms });
+        self.refresh_hover(self.pointer);
+        fb
+    }
+
+    pub fn add_explicit_h(&mut self) -> Feedback {
+        let atoms = self.moving_atoms().into_iter().collect();
+        let fb = self.commit(&Op::AddExplicitH { atoms });
+        self.refresh_hover(self.pointer);
+        fb
+    }
+
+    pub fn remove_explicit_h(&mut self) -> Feedback {
+        let atoms = self.moving_atoms().into_iter().collect();
+        let fb = self.commit(&Op::RemoveExplicitH { atoms });
+        self.refresh_hover(self.pointer);
+        fb
+    }
+
+    pub fn toggle_zwitterion(&mut self) -> Feedback {
+        let atoms = self.moving_atoms().into_iter().collect();
+        let fb = self.commit(&Op::ToggleZwitterion { atoms });
+        self.refresh_hover(self.pointer);
+        fb
     }
 
     /// Insert `mol` centred on `at`, stepping it down and right while it
@@ -1212,6 +1411,7 @@ impl Editor {
         let old_bonds: BTreeSet<BondId> = m.bonds().map(|(id, _)| id).collect();
         let old_texts: BTreeSet<TextId> = m.texts().map(|(id, _)| id).collect();
         let old_arrows: BTreeSet<ArrowId> = m.arrows().map(|(id, _)| id).collect();
+        let old_brackets: BTreeSet<BracketId> = m.brackets().map(|(id, _)| id).collect();
         let feedback = self.commit(&Op::Insert { molecule: mol });
         if feedback.changed {
             let m = self.doc.molecule();
@@ -1219,6 +1419,7 @@ impl Editor {
             self.selection.bonds = m.bonds().map(|(id, _)| id).filter(|id| !old_bonds.contains(id)).collect();
             self.selection.texts = m.texts().map(|(id, _)| id).filter(|id| !old_texts.contains(id)).collect();
             self.selection.arrows = m.arrows().map(|(id, _)| id).filter(|id| !old_arrows.contains(id)).collect();
+            self.selection.brackets = m.brackets().map(|(id, _)| id).filter(|id| !old_brackets.contains(id)).collect();
         }
         self.refresh_hover(self.pointer);
         feedback
@@ -1241,7 +1442,7 @@ impl Editor {
         if radians.abs() < 1e-9 || self.molecule().is_empty() {
             return Feedback::default();
         }
-        let Some(TransformTargets { atoms, texts, arrows, pivot }) = self.transform_targets() else {
+        let Some(TransformTargets { atoms, texts, arrows, brackets, pivot }) = self.transform_targets() else {
             return Feedback::default();
         };
         self.doc.checkpoint();
@@ -1262,6 +1463,15 @@ impl Editor {
                 arrow.to = pivot + (arrow.to - pivot).rotated(radians);
             }
         }
+        for br in brackets {
+            if let Some(b) = mol.bracket_mut(br) {
+                let c = (b.lo + b.hi) / 2.0;
+                let nc = pivot + (c - pivot).rotated(radians);
+                let delta = nc - c;
+                b.lo += delta;
+                b.hi += delta;
+            }
+        }
         self.refresh_hover(self.pointer);
         Feedback::changed()
     }
@@ -1274,7 +1484,7 @@ impl Editor {
         if self.molecule().is_empty() {
             return Feedback::default();
         }
-        let Some(TransformTargets { atoms, texts, arrows, pivot }) = self.transform_targets() else {
+        let Some(TransformTargets { atoms, texts, arrows, brackets, pivot }) = self.transform_targets() else {
             return Feedback::default();
         };
         let flip = |p: Vec2| {
@@ -1317,6 +1527,14 @@ impl Editor {
                 arrow.to = flip(arrow.to);
             }
         }
+        for br in brackets {
+            if let Some(b) = mol.bracket_mut(br) {
+                let p1 = flip(b.lo);
+                let p2 = flip(b.hi);
+                b.lo = Vec2::new(p1.x.min(p2.x), p1.y.min(p2.y));
+                b.hi = Vec2::new(p1.x.max(p2.x), p1.y.max(p2.y));
+            }
+        }
         self.refresh_hover(self.pointer);
         Feedback::changed()
     }
@@ -1352,19 +1570,22 @@ impl Editor {
         if m.is_empty() {
             return None;
         }
-        let (atoms, texts, arrows): (Vec<AtomId>, Vec<TextId>, Vec<ArrowId>) = if self.selection.is_empty() {
-            (
-                m.atoms().map(|(id, _)| id).collect(),
-                m.texts().map(|(id, _)| id).collect(),
-                m.arrows().map(|(id, _)| id).collect(),
-            )
-        } else {
-            (
-                self.moving_atoms().into_iter().collect(),
-                self.selection.texts.iter().copied().collect(),
-                self.selection.arrows.iter().copied().collect(),
-            )
-        };
+        let (atoms, texts, arrows, brackets): (Vec<AtomId>, Vec<TextId>, Vec<ArrowId>, Vec<BracketId>) =
+            if self.selection.is_empty() {
+                (
+                    m.atoms().map(|(id, _)| id).collect(),
+                    m.texts().map(|(id, _)| id).collect(),
+                    m.arrows().map(|(id, _)| id).collect(),
+                    m.brackets().map(|(id, _)| id).collect(),
+                )
+            } else {
+                (
+                    self.moving_atoms().into_iter().collect(),
+                    self.selection.texts.iter().copied().collect(),
+                    self.selection.arrows.iter().copied().collect(),
+                    self.selection.brackets.iter().copied().collect(),
+                )
+            };
         let mut lo = Vec2::new(f64::INFINITY, f64::INFINITY);
         let mut hi = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
         let mut expand = |p: Vec2| {
@@ -1391,7 +1612,13 @@ impl Editor {
                 expand(arrow.to);
             }
         }
-        lo.x.is_finite().then_some(TransformTargets { atoms, texts, arrows, pivot: (lo + hi) / 2.0 })
+        for &br in &brackets {
+            if let Some(b) = m.bracket(br) {
+                expand(b.lo);
+                expand(b.hi);
+            }
+        }
+        lo.x.is_finite().then_some(TransformTargets { atoms, texts, arrows, brackets, pivot: (lo + hi) / 2.0 })
     }
 
     pub fn select_all(&mut self) {
@@ -1400,6 +1627,7 @@ impl Editor {
         self.selection.bonds = m.bonds().map(|(id, _)| id).collect();
         self.selection.texts = m.texts().map(|(id, _)| id).collect();
         self.selection.arrows = m.arrows().map(|(id, _)| id).collect();
+        self.selection.brackets = m.brackets().map(|(id, _)| id).collect();
     }
 
     fn after_history_change(&mut self, changed: bool) -> Feedback {
@@ -1852,5 +2080,73 @@ mod tests {
         for (id, p) in before_pos {
             assert!((ed.molecule().pos(id) - p).len() < 1e-9);
         }
+    }
+
+    #[test]
+    fn superatoms_isotopes_radicals_hydrogens_zwitterion_and_brackets() {
+        use crate::io::{self, ChemFormat};
+
+        let mut ed = Editor::default();
+        // Draw ethane, convert ends to Ph and CO2Et, verify formula & expansion.
+        let _ = click(&mut ed, Vec2::ZERO);
+        let ids: Vec<AtomId> = ed.molecule().atoms().map(|(id, _)| id).collect();
+        let p0 = ed.molecule().pos(ids[0]);
+        let p1 = ed.molecule().pos(ids[1]);
+        ed.set_tool(Tool::Superatom("Ph".to_string()));
+        assert!(click(&mut ed, p0).changed);
+        ed.set_tool(Tool::Superatom("CO2Et".to_string()));
+        assert!(click(&mut ed, p1).changed);
+        assert_eq!(ed.molecule().formula().plain(), "C9H10O2");
+        assert!(ed.molecule().has_superatoms());
+
+        assert!(ed.expand_superatoms().changed);
+        assert!(!ed.molecule().has_superatoms());
+        assert_eq!(ed.molecule().formula().plain(), "C9H10O2");
+        assert_eq!(ed.molecule().valence_errors().count(), 0);
+
+        // Isotope & radical on methane -> 13CH3•
+        let _ = ed.clear();
+        ed.set_tool(Tool::Element(Element::C));
+        assert!(click(&mut ed, Vec2::ZERO).changed);
+        ed.select_all();
+        assert!(ed.set_isotope_on_selection(Some(13)).changed);
+        ed.select_all();
+        assert!(ed.set_radical_on_selection(1).changed);
+        let c = ed.molecule().atoms().next().unwrap().0;
+        assert_eq!(ed.molecule().atom(c).unwrap().isotope, Some(13));
+        assert_eq!(ed.molecule().atom(c).unwrap().radical, 1);
+        assert_eq!(ed.molecule().implicit_h(c), 3);
+
+        // Add explicit H & remove explicit H (preserving deuterium 2H)
+        assert!(ed.add_explicit_h().changed);
+        assert_eq!(ed.molecule().atom_count(), 4);
+        assert_eq!(ed.molecule().implicit_h(c), 0);
+        // Label one explicit H as deuterium (2H)
+        let one_h = ed.molecule().atoms().find(|(_, a)| a.element == Element::H).unwrap().0;
+        ed.selection.clear();
+        ed.selection.atoms.insert(one_h);
+        assert!(ed.set_isotope_on_selection(Some(2)).changed);
+        // Remove explicit H removes the two protium H's, keeps the 2H!
+        assert!(ed.remove_explicit_h().changed);
+        assert_eq!(ed.molecule().atom_count(), 2);
+
+        // Zwitterion toggle on glycine: neutral -> +H3N-CH2-COO- -> neutral
+        let gly = io::decode(b"NCC(=O)O", ChemFormat::Smiles).unwrap().molecule;
+        let _ = ed.load(gly);
+        assert!(ed.toggle_zwitterion().changed);
+        assert_eq!(ed.molecule().atoms().map(|(_, a)| a.charge as i32).sum::<i32>(), 0);
+        assert!(ed.molecule().atoms().any(|(_, a)| a.element == Element::N && a.charge == 1));
+        assert!(ed.molecule().atoms().any(|(_, a)| a.element == Element::O && a.charge == -1));
+        assert!(ed.toggle_zwitterion().changed);
+        assert!(ed.molecule().atoms().all(|(_, a)| a.charge == 0));
+
+        // Polymer bracket tool: drag to create, apply_text to edit repeat label
+        ed.set_tool(Tool::Bracket);
+        assert!(drag(&mut ed, Vec2::new(-1.0, -1.0), Vec2::new(1.0, 1.0), Press::default()).changed);
+        assert_eq!(ed.molecule().bracket_count(), 1);
+        let br = ed.molecule().brackets().next().unwrap().0;
+        assert_eq!(ed.molecule().bracket(br).unwrap().label, "n");
+        assert!(ed.apply_text(TextRequest::EditBracket(br), "20".to_string()).changed);
+        assert_eq!(ed.molecule().bracket(br).unwrap().label, "20");
     }
 }

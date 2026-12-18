@@ -36,6 +36,11 @@ pub fn name(mol: &Molecule, atoms: &[AtomId]) -> Option<String> {
     if atoms.iter().any(|&a| mol.atom(a).is_none_or(super::Atom::is_generic)) {
         return None;
     }
+    if atoms.iter().any(|&a| mol.atom(a).is_some_and(super::Atom::is_superatom)) {
+        let expanded = mol.submolecule(atoms).expand_superatoms();
+        let all: Vec<_> = expanded.atoms().map(|(id, _)| id).collect();
+        return name(&expanded, &all);
+    }
     if let Some(n) = inorganic(mol, atoms) {
         return Some(n);
     }
@@ -63,6 +68,11 @@ pub fn name(mol: &Molecule, atoms: &[AtomId]) -> Option<String> {
 pub fn common_name(mol: &Molecule, atoms: &[AtomId]) -> Option<String> {
     if atoms.iter().any(|&a| mol.atom(a).is_none_or(super::Atom::is_generic)) {
         return None;
+    }
+    if atoms.iter().any(|&a| mol.atom(a).is_some_and(super::Atom::is_superatom)) {
+        let expanded = mol.submolecule(atoms).expand_superatoms();
+        let all: Vec<_> = expanded.atoms().map(|(id, _)| id).collect();
+        return common_name(&expanded, &all);
     }
     known_structure(mol, atoms)
 }

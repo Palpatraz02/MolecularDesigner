@@ -310,12 +310,23 @@ impl Builder {
         id
     }
 
+    pub fn superatom(&mut self, file_id: u64, abbrev: &str, pos: Vec2) -> AtomId {
+        let atom = crate::chem::Atom::superatom(abbrev, pos);
+        let id = self.import.molecule.add_atom(atom);
+        self.ids.insert(file_id, id);
+        id
+    }
+
     pub fn text(&mut self, pos: Vec2, text: String) {
         self.import.molecule.add_text(crate::chem::TextLabel { pos, text });
     }
 
     pub fn arrow(&mut self, from: Vec2, to: Vec2, kind: crate::chem::ArrowKind) {
         self.import.molecule.add_arrow(crate::chem::Arrow { from, to, kind });
+    }
+
+    pub fn bracket(&mut self, lo: Vec2, hi: Vec2, label: String) {
+        self.import.molecule.add_bracket(crate::chem::Bracket::normalized(lo, hi, label));
     }
 
     /// Add a bond between file ids; `order` 15 means aromatic (1.5).

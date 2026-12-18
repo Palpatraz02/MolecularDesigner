@@ -216,6 +216,11 @@ impl MoleculeCanvas {
                 let Some(t) = ed.molecule().text(id) else { return };
                 (t.pos, t.text.clone())
             }
+            TextRequest::EditBracket(id) => {
+                let ed = self.editor();
+                let Some(b) = ed.molecule().bracket(id) else { return };
+                (b.hi, b.label.clone())
+            }
         };
         let screen = self.view().to_screen(model_pos);
         let pop = gtk::Popover::builder().has_arrow(true).build();

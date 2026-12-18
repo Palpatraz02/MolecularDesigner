@@ -114,18 +114,41 @@ impl ValenceState {
 }
 
 /// Validate an atom whose explicit bond orders add up to `used`.
+#[cfg(test)]
 pub fn evaluate(element: Element, charge: i8, used: u8) -> ValenceState {
+    evaluate_full(element, charge, used, 0, None)
+}
+
+/// Validate an atom with `used` explicit bond orders, `radical` unpaired
+/// electrons (`0`, `1` = monoradical, `2` = biradical/carbene), and an
+/// optional `explicit_h` override (`None` = automatic implicit hydrogens).
+pub fn evaluate_full(
+    element: Element,
+    charge: i8,
+    used: u8,
+    radical: u8,
+    explicit_h: Option<u8>,
+) -> ValenceState {
     let Some(allowed) = allowed_valences(element, charge) else {
         return ValenceState::Unchecked;
     };
     let Some(max) = allowed.max() else {
         return ValenceState::BadCharge;
     };
-    match allowed.as_slice().iter().find(|&&v| v >= used) {
+    if let Some(eh) = explicit_h {
+        let total = used.saturating_add(eh).saturating_add(radical);
+        return if total <= max {
+            ValenceState::Ok { implicit_h: eh }
+        } else {
+            ValenceState::Exceeded { used: total, max }
+        };
+    }
+    let occupied = used.saturating_add(radical);
+    match allowed.as_slice().iter().find(|&&v| v >= occupied) {
         Some(&v) => ValenceState::Ok {
-            implicit_h: if element.data().implicit_h { v - used } else { 0 },
+            implicit_h: if element.data().implicit_h { v - occupied } else { 0 },
         },
-        None => ValenceState::Exceeded { used, max },
+        None => ValenceState::Exceeded { used: occupied, max },
     }
 }
 

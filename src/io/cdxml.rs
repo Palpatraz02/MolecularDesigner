@@ -100,11 +100,32 @@ pub fn write(mol: &Molecule) -> String {
                 ));
                 continue;
             }
+            if let Some(ref sa) = atom.superatom {
+                attrs.push_str(" NodeType=\"Nickname\"");
+                let sym: f64 = sa.chars().map(char_width).sum();
+                let tx = x - sym / 2.0;
+                let ty = y + 0.36 * LABEL_SIZE;
+                out.push_str(&format!(
+                    "<n {attrs}><t id=\"{}\" p=\"{tx:.2} {ty:.2}\" LabelJustification=\"Center\" \
+                     LabelAlignment=\"Center\"><s font=\"3\" size=\"10\" face=\"96\">{}</s></t></n>\n",
+                    id(),
+                    xml_escape(sa)
+                ));
+                continue;
+            }
             if atom.element != Element::C {
                 attrs.push_str(&format!(" Element=\"{}\"", atom.element.number()));
             }
             if atom.charge != 0 {
                 attrs.push_str(&format!(" Charge=\"{}\"", atom.charge));
+            }
+            if let Some(iso) = atom.isotope {
+                attrs.push_str(&format!(" Isotope=\"{iso}\""));
+            }
+            match atom.radical {
+                1 => attrs.push_str(" Radical=\"Doublet\""),
+                2 => attrs.push_str(" Radical=\"Triplet\""),
+                _ => {}
             }
             match depiction::atom_label(mol, a) {
                 None => out.push_str(&format!("<n {attrs}/>\n")),
@@ -169,11 +190,23 @@ pub fn write(mol: &Molecule) -> String {
             ArrowKind::Equilibrium => "ArrowheadHead=\"HalfLeft\" ArrowheadTail=\"HalfLeft\" ShaftSpacing=\"3\" EquilibriumRatio=\"50\"",
             ArrowKind::Retrosynthesis => "ArrowheadHead=\"Full\" ArrowheadType=\"Angle\" ShaftSpacing=\"3\"",
             ArrowKind::Resonance => "ArrowheadHead=\"Full\" ArrowheadTail=\"Full\" ArrowheadType=\"Solid\"",
+            ArrowKind::CurvedFull => "ArrowheadHead=\"Full\" ArrowheadType=\"Solid\" AngularSize=\"90\"",
+            ArrowKind::CurvedFishhook => "ArrowheadHead=\"HalfLeft\" ArrowheadType=\"Solid\" AngularSize=\"90\"",
         };
         out.push_str(&format!(
             "<arrow id=\"{}\" BoundingBox=\"{bx0:.2} {by0:.2} {bx1:.2} {by1:.2}\" \
              Tail3D=\"{x1:.2} {y1:.2} 0\" Head3D=\"{x2:.2} {y2:.2} 0\" {kind_attrs}/>\n",
             id()
+        ));
+    }
+    for (_, br) in mol.brackets() {
+        let (x0, y0) = tf(br.lo);
+        let (x1, y1) = tf(br.hi);
+        out.push_str(&format!(
+            "<graphic id=\"{}\" BoundingBox=\"{x0:.2} {y0:.2} {x1:.2} {y1:.2}\" \
+             GraphicType=\"Bracket\" BracketType=\"SquarePair\" RepeatCount=\"{}\"/>\n",
+            id(),
+            xml_escape(&br.label)
         ));
     }
     out.push_str("</page>\n</CDXML>\n");
@@ -307,7 +340,13 @@ fn read_arrow(a: &Node, b: &mut Builder, scale: f64) {
     }
     let head = a.attr("ArrowheadHead").unwrap_or("Full");
     let tail = a.attr("ArrowheadTail");
-    let kind = if a.attr("EquilibriumRatio").is_some() || (head.starts_with("Half") && tail.is_some()) {
+    let kind = if a.attr("AngularSize").is_some() {
+        if head.starts_with("Half") {
+            ArrowKind::CurvedFishhook
+        } else {
+            ArrowKind::CurvedFull
+        }
+    } else if a.attr("EquilibriumRatio").is_some() || (head.starts_with("Half") && tail.is_some()) {
         ArrowKind::Equilibrium
     } else if a.attr("ArrowheadType") == Some("Angle") || a.attr("ShaftSpacing").is_some() {
         ArrowKind::Retrosynthesis
@@ -320,6 +359,17 @@ fn read_arrow(a: &Node, b: &mut Builder, scale: f64) {
 }
 
 fn read_graphic_arrow(g: &Node, b: &mut Builder, scale: f64) {
+    if g.attr("GraphicType") == Some("Bracket") {
+        let Some(bb) = g.attr("BoundingBox") else { return };
+        let nums: Vec<f64> = bb.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+        if nums.len() >= 4 {
+            let lo = Vec2::new(nums[0], nums[1]) / scale;
+            let hi = Vec2::new(nums[2], nums[3]) / scale;
+            let label = g.attr("RepeatCount").unwrap_or("n").to_string();
+            b.bracket(lo, hi, label);
+        }
+        return;
+    }
     if g.attr("GraphicType") != Some("Line") {
         return;
     }
@@ -404,6 +454,10 @@ fn read_node(n: &Node, b: &mut Builder, scale: f64) {
 
     let charge = n.attr("Charge").and_then(|c| c.parse::<i8>().ok()).unwrap_or(0);
     let trimmed_label = label.trim();
+    if node_type == "Nickname" && crate::chem::abbrev::lookup(trimmed_label).is_some() {
+        b.superatom(id, trimmed_label, pos);
+        return;
+    }
     if !trimmed_label.is_empty()
         && (node_type == "GenericNickname"
             || (node_type != "Element" && element_from_label(trimmed_label).is_none()))
@@ -428,6 +482,19 @@ fn read_node(n: &Node, b: &mut Builder, scale: f64) {
         _ => element_from_label(trimmed_label).unwrap_or(Element::C),
     };
     let atom = b.atom(id, element, pos, charge);
+    if let Some(iso) = n.attr("Isotope").and_then(|v| v.parse::<u16>().ok()) {
+        b.import.molecule.atom_mut(atom).unwrap().isotope = Some(iso);
+    }
+    if let Some(rad) = n.attr("Radical") {
+        let r = match rad {
+            "Doublet" => 1,
+            "Singlet" | "Triplet" => 2,
+            _ => 0,
+        };
+        if r > 0 {
+            b.import.molecule.atom_mut(atom).unwrap().radical = r;
+        }
+    }
     if let Some(h) = n.attr("NumHydrogens").and_then(|h| h.parse::<u8>().ok()) {
         b.explicit_h.insert(atom, h);
     }
@@ -563,5 +630,28 @@ pub(crate) mod tests {
         assert_eq!(bm.arrow_count(), 4);
         let kinds: Vec<ArrowKind> = bm.arrows().map(|(_, a)| a.kind).collect();
         assert_eq!(kinds, vec![ArrowKind::Forward, ArrowKind::Equilibrium, ArrowKind::Retrosynthesis, ArrowKind::Resonance]);
+    }
+
+    #[test]
+    fn roundtrip_preserves_isotopes_radicals_superatoms_curved_arrows_and_brackets() {
+        let mut m = Molecule::new();
+        let mut c = Atom::new(Element::C, Vec2::ZERO);
+        c.isotope = Some(13);
+        c.radical = 1;
+        let cid = m.add_atom(c);
+        let boc = m.add_atom(Atom::superatom("Boc", Vec2::new(1.0, 0.0)));
+        m.add_bond(cid, boc, BondOrder::Single);
+        m.add_arrow(crate::chem::Arrow { from: Vec2::new(0.0, -0.5), to: Vec2::new(1.0, -0.5), kind: ArrowKind::CurvedFull });
+        m.add_arrow(crate::chem::Arrow { from: Vec2::new(0.0, 0.5), to: Vec2::new(1.0, 0.5), kind: ArrowKind::CurvedFishhook });
+        m.add_bracket(crate::chem::Bracket::normalized(Vec2::new(-0.5, -0.8), Vec2::new(1.5, 0.8), "n"));
+
+        let xml = write(&m);
+        let bm = read(&xml).unwrap().molecule;
+        assert!(bm.atoms().any(|(_, a)| a.isotope == Some(13) && a.radical == 1));
+        assert!(bm.atoms().any(|(_, a)| a.superatom.as_deref() == Some("Boc")));
+        let kinds: Vec<ArrowKind> = bm.arrows().map(|(_, a)| a.kind).collect();
+        assert_eq!(kinds, vec![ArrowKind::CurvedFull, ArrowKind::CurvedFishhook]);
+        assert_eq!(bm.bracket_count(), 1);
+        assert_eq!(bm.brackets().next().unwrap().1.label, "n");
     }
 }
