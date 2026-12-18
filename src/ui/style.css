@@ -1,0 +1,103 @@
+moleculecanvas {
+  background-color: var(--view-bg-color);
+  color: var(--view-fg-color);
+}
+
+.tool-palette {
+  padding: 8px;
+}
+
+.tool-palette button {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+}
+
+.tool-palette .caption-heading {
+  margin-top: 6px;
+}
+
+.element-label {
+  font-weight: bold;
+  font-size: 1.05em;
+}
+
+.statusbar {
+  padding: 6px 12px;
+}
+
+.selection-tag {
+  padding: 1px 8px;
+  border-radius: 99px;
+  font-size: 0.85em;
+  font-weight: bold;
+  color: var(--accent-fg-color);
+  background-color: var(--accent-bg-color);
+}
+
+.statusbar button.circular {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+}
+
+.info-name {
+  font-size: 1.3em;
+  font-weight: bold;
+}
+
+.info-structure {
+  margin-bottom: 6px;
+}
+
+.drop-overlay {
+  background-color: color-mix(in srgb, var(--window-bg-color) 85%, transparent);
+}
+
+.drop-overlay-card {
+  padding: 28px 40px;
+  border-radius: 16px;
+  border: 2px dashed var(--accent-color);
+  background-color: var(--dialog-bg-color);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
+}
+
+.periodic-table .pt-cell {
+  min-width: 34px;
+  min-height: 36px;
+  padding: 2px;
+  border-radius: 6px;
+}
+
+.periodic-table .pt-num {
+  font-size: 0.62em;
+  opacity: 0.7;
+}
+
+.periodic-table .pt-sym {
+  font-size: 0.9em;
+  font-weight: bold;
+}
+
+.periodic-table .pt-range {
+  font-size: 0.65em;
+}
+
+.pt-nonmetal { background-color: alpha(#3584e4, 0.18); }
+.pt-noble { background-color: alpha(#9141ac, 0.18); }
+.pt-alkali { background-color: alpha(#e01b24, 0.18); }
+.pt-alkaline { background-color: alpha(#e66100, 0.18); }
+.pt-metalloid { background-color: alpha(#26a269, 0.18); }
+.pt-halogen { background-color: alpha(#2ec27e, 0.22); }
+.pt-post { background-color: alpha(#63452c, 0.18); }
+.pt-transition { background-color: alpha(#c061cb, 0.14); }
+.pt-lanthanide { background-color: alpha(#613583, 0.20); }
+.pt-actinide { background-color: alpha(#a51d2d, 0.18); }
+
+.template-card {
+  padding: 4px;
+}
+
+.inline-text-editor {
+  padding: 6px;
+}
