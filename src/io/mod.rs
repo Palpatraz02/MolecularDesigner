@@ -15,7 +15,9 @@
 pub mod cdx;
 pub mod cdxml;
 pub mod molfile;
+pub mod png;
 pub mod smiles;
+pub mod svg;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

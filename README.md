@@ -41,8 +41,14 @@ src/
 │   ├── cdxml.rs         ChemDraw XML (read/write)
 │   ├── cdx.rs           ChemDraw binary (read/write)
 │   ├── molfile.rs       MDL molfile V2000/V3000 and SDF (read/write)
+│   ├── png.rs           headless Cairo PNG renderer + base64 encoder (for MCP vision)
 │   ├── smiles.rs        SMILES (read with 2D layout, write with stereo)
+│   ├── svg.rs           headless pure-Rust SVG renderer (no GTK required)
 │   └── mod.rs           format detection, import normalisation, kekulisation
+├── mcp/                 Model Context Protocol (MCP) stdio JSON-RPC 2.0 server
+│   └── mod.rs           10 chemistry/MS/peptide/reaction/SMARTS/conversion/vision tools
+├── bin/
+│   └── molecular-designer-mcp.rs  headless MCP server binary (`cargo run --bin molecular-designer-mcp`)
 └── ui/                  GTK 4 / libadwaita
     ├── canvas.rs        custom widget: input → editor, zoom/pan
     ├── render.rs        GSK render-node drawing (GPU accelerated)
@@ -310,6 +316,45 @@ exactly where you mean:
 | Insert structure | `Ctrl Shift I`, `+` in the header bar, or right-click → Insert Structure… |
 | Templates | `Ctrl T`, grid button in the header bar, or right-click → Templates… |
 | Structure info | `Ctrl I`, right-click → Structure Info…, or the ⓘ button in the status bar |
+
+## MCP Server (for AI Agents)
+
+Molecular Designer includes a headless **Model Context Protocol (MCP)** stdio server binary (`molecular-designer-mcp`) so coding and research agents (Antigravity, Claude Desktop, Claude Code, Cursor, Codex, etc.) can call its chemistry, mass-spectrometry, peptide MS/MS, reaction stoichiometry, SMARTS, and file-conversion engines directly without needing GTK or a display server.
+
+### Build
+
+```sh
+cargo build --release --bin molecular-designer-mcp
+```
+
+### Example MCP Client Configuration
+
+Add this entry to your agent's `mcp_config.json` / `claude_desktop_config.json` / `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "molecular-designer": {
+      "command": "/path/to/MolecularDesigner/target/release/molecular-designer-mcp"
+    }
+  }
+}
+```
+
+### Available MCP Tools
+
+| Tool | What it does |
+| --- | --- |
+| `analyze_structure` | Offline IUPAC/common/peptide name, formula, MW, exact mass, elemental analysis, CIP stereo (`R`/`S`, `E`/`Z`), RDKit-exact descriptors (`logP`, `TPSA`, `MR`, `HBD`/`HBA`, `RotB`, `Fsp³`), Lipinski/Veber, pKa/pH 7.4 microspecies, valence & depiction checks |
+| `mass_spec` | ESI+/ESI− monoisotopic adducts (`[M+H]⁺`, `[M+NH₄]⁺`, `[M+Na]⁺`, `[M+K]⁺`, multiply charged `2+`/`3+`, `[M−H]⁻`, `[M+Cl]⁻`, `[M+HCOO]⁻`) and simulated unit or high-res Orbitrap/FT-ICR isotopic fine structure (heavy-label aware) |
+| `peptide_analysis` | Build or recognize a peptide and compute `pI`, net charge at any `pH`, GRAVY hydropathy, ESI ions, and theoretical MS/MS fragment ion ladder (`a/b/c/y/z•`, `z = 1, 2`, `−H₂O`, `−NH₃`) + TSV table |
+| `analyze_reaction` | Partition a CDXML/CDX reaction scheme or reactant/product SMILES lists; computes mass balance, atom economy (%), and limiting-reagent theoretical yield |
+| `convert_structure` | Convert between `cdxml`, `cdx`, `mol`, `sdf`, `smiles`, and headless `svg`, with optional 2D `cleanup`, `zwitterion`, `expand_superatoms`, and explicit-H control |
+| `smarts_match` | Match an RDKit-style SMARTS substructure query and return matched atom indices and elements |
+| `validate_structure` | Strict valence validation and 2D drawing-quality depiction checks |
+| `list_templates_and_abbreviations` | Search the 45 built-in structure templates and 31 collapsible superatom abbreviations |
+| `open_in_app` | Open a SMILES, peptide sequence, or file directly in the Molecular Designer desktop window |
+| `render_image` | Render any molecule, peptide, file, or reaction scheme headlessly to PNG and return it as a native MCP `image/png` block so multimodal agents can visually inspect structures (optionally saving to disk) |
 
 ## Roadmap
 

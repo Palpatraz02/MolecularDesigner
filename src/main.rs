@@ -1,9 +1,6 @@
 //! Molecular Designer: a native GNOME chemical structure editor.
 
-mod chem;
-mod editor;
-mod geom;
-mod io;
+pub use molecular_designer::{chem, editor, geom, io};
 mod ui;
 
 use adw::prelude::*;
